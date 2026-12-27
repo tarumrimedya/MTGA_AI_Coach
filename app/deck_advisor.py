@@ -836,69 +836,313 @@ def _is_card_legal_in_format(
     return bool(sets & legal_sets)
 
 
+_CANDIDATE_BUCKETS = (
+    ("interaction", "Etkilesim/Removal"),
+    ("disruption_utility", "El Bozma/Koruma/Deger"),
+    ("early_threats", "Erken Tehdit (1-2M)"),
+    ("mid_threats", "Orta Tehdit (3M)"),
+    ("top_end", "Ust Egri (4-5+M)"),
+    ("lands", "Toprak"),
+)
+_INTERACTION_RE = re.compile(
+    r"destroy target|exile target|deals \d+ damage|counter target|gets -\d+/-?\d+|"
+    r"sacrifices a creature|sacrifice a creature|\bfight\b|\bbite\b|deals damage equal to",
+    re.IGNORECASE,
+)
+_DISRUPTION_UTIL_RE = re.compile(
+    r"\bdiscards?\b|reveals? (?:their|his or her) hand|look at target opponent's hand|"
+    r"exile (?:a|up to .*?) (?:nonland )?card from (?:it|a graveyard)|exile .* graveyard|"
+    r"\bhexproof\b|\bindestructible\b|\bdraws?\b|\bsurveil\b|\bscry\b|"
+    r"search your library for a .* land|add \{",
+    re.IGNORECASE,
+)
+_DUAL_OR_RAMP_RE = re.compile(r"enters tapped|pay 2 life|basic land|surveil 1|add \{", re.IGNORECASE)
+_COLOR_TO_CODE = {
+    "white": "W", "w": "W",
+    "blue": "U", "u": "U",
+    "black": "B", "b": "B",
+    "red": "R", "r": "R",
+    "green": "G", "g": "G",
+}
+_CODE_TO_COLOR_NAME = {"W": "White", "U": "Blue", "B": "Black", "R": "Red", "G": "Green"}
+_RARITY_TIEBREAK = {"mythic": 1.35, "rare": 1.15, "uncommon": 0.65, "common": 0.2, "land": 0.2, "unknown": 0.0}
+_OWNED_BUCKET_QUOTAS = {
+    "interaction": 12,
+    "disruption_utility": 8,
+    "early_threats": 10,
+    "mid_threats": 8,
+    "top_end": 6,
+    "lands": 4,
+}
+_CRAFT_BUCKET_QUOTAS = {
+    "interaction": 10,
+    "disruption_utility": 6,
+    "early_threats": 8,
+    "mid_threats": 6,
+    "top_end": 4,
+    "lands": 2,
+}
+
+
+def _normalize_color_codes(colors: set[str] | list[str]) -> set[str]:
+    out: set[str] = set()
+    for c in colors:
+        code = _COLOR_TO_CODE.get(str(c).strip().lower())
+        if code:
+            out.add(code)
+    return out
+
+
+def _classify_candidate_bucket(card: dict[str, Any]) -> str:
+    t_low = (card.get("type") or "").lower()
+    if "land" in t_low:
+        return "lands"
+    cmc = int(card.get("cmc") if card.get("cmc") is not None else 99)
+    txt = card.get("_search_text") or " ".join(card.get("abilities") or []).lower()
+    is_creature = "creature" in t_low
+    is_spell = ("instant" in t_low) or ("sorcery" in t_low) or ("enchantment" in t_low) or ("artifact" in t_low)
+
+    if cmc <= 3 and is_spell and _INTERACTION_RE.search(txt):
+        return "interaction"
+    if cmc <= 3 and _DISRUPTION_UTIL_RE.search(txt):
+        return "disruption_utility"
+    if cmc <= 2 and (is_creature or "vehicle" in t_low):
+        return "early_threats"
+    if cmc == 3 and (is_creature or "planeswalker" in t_low or "enchantment" in t_low or "artifact" in t_low):
+        return "mid_threats"
+    if cmc <= 2 and _INTERACTION_RE.search(txt):
+        return "interaction"
+    return "top_end"
+
+
+def _score_candidate(card: dict[str, Any], bucket: str, qty: int, for_owned: bool) -> float:
+    cmc = int(card.get("cmc") if card.get("cmc") is not None else 6)
+    txt = card.get("_search_text") or ""
+    rarity = card.get("rarity") or "unknown"
+    t_low = (card.get("type") or "").lower()
+    score = _RARITY_TIEBREAK.get(rarity, 0.0)
+
+    if bucket == "lands":
+        ci_len = len(card.get("color_identity") or [])
+        if ci_len >= 2:
+            score += 3.0
+        # Untapped dual / shock / fast / verge / surveil / creature lands
+        if re.search(r"becomes a \d+/\d+", txt):
+            score += 3.2
+        if re.search(r"pay 2 life", txt):
+            score += 3.2
+        if re.search(r"enters tapped unless|activate only if you control|if you control a (?:plains|island|swamp|mountain|forest)", txt):
+            score += 2.6
+        if "surveil" in txt:
+            score += 2.5
+        if "draw a card" in txt:
+            score += 1.4
+        if "enters tapped." in txt and not re.search(r"surveil|becomes a \d+/\d+", txt):
+            score -= 1.8
+        if "gate" in t_low:
+            score -= 1.0
+    elif bucket == "interaction":
+        if "instant" in t_low:
+            score += 1.8
+        score += max(0.0, 4.0 - cmc) * 1.1
+        if re.search(r"destroy target (?:creature|permanent|artifact|enchantment)|exile target|counter target", txt):
+            score += 2.0
+        if "flash" in txt or "or planeswalker" in txt or "can't be countered" in txt:
+            score += 0.7
+        if "sacrifices" not in txt and "sacrifice " in txt and cmc == 1 and "artifact" in t_low:
+            score -= 1.5  # Goblin Firebomb gibi pahali aktivasyonlu artefaktlar geriye
+    elif bucket == "disruption_utility":
+        score += max(0.0, 4.0 - cmc) * 0.9
+        if re.search(r"reveals? (?:their|his or her) hand|look at target opponent's hand|target opponent discards|target player discards|discards? that card", txt):
+            score += 3.2
+        if re.search(r"exile .* graveyard", txt):
+            score += 1.8
+        if re.search(r"hexproof|indestructible|protection from", txt):
+            score += 1.8
+        if re.search(r"draw (?:a|two|\d+) card|surveil|scry", txt):
+            score += 1.1
+        if "instant" in t_low:
+            score += 0.6
+        if "equipment" in t_low:
+            score -= 1.2
+    elif bucket == "early_threats":
+        score += max(0.0, 3.0 - cmc) * 0.9
+        if re.search(r"flying|deathtouch|lifelink|haste|menace|flash|vigilance|ward|draw a card|surveil|look at target opponent's hand", txt):
+            score += 1.4
+        if "creature" in t_low:
+            score += 0.8
+    elif bucket == "mid_threats":
+        if re.search(r"flying|deathtouch|lifelink|ward|draw a card|destroy target|exile target|token|return .* graveyard", txt):
+            score += 1.6
+        if "creature" in t_low or "planeswalker" in t_low or "enchantment" in t_low:
+            score += 0.8
+    else:  # top_end
+        has_cheap_alt = bool(re.search(r"impending \d+—\{[0-3]|\bwarp\b|\bplot\b|\bprototype\b", txt))
+        if cmc == 4:
+            score += 2.5
+        elif cmc == 5:
+            score += 2.4 if has_cheap_alt else 1.5
+        elif cmc >= 6:
+            score += 0.2 if has_cheap_alt else -2.5  # 6+ MV sadece ucuz alternatif varsa veya cok sinirli girsin
+        if re.search(r"destroy all|exile all|each opponent|return .* battlefield|return .* graveyard|draw", txt):
+            score += 1.5
+
+    # Dusuk kaliteli/sadece limited vanilya kartlardan kacin
+    if bucket in ("early_threats", "mid_threats") and not (card.get("abilities") or []):
+        score -= 1.0
+
+    # Sahip olunan havuzda 3-4 kopya olan kartlara hafif bonus ver (tutarli deste kurulsun)
+    if for_owned:
+        score += min(qty, 4) * 0.35
+    elif rarity in ("rare", "mythic"):
+        score += 0.9
+
+    return round(score, 3)
+
+
+def _format_candidate_line(card: dict[str, Any], bucket_label: str, qty: int, for_craft: bool = False) -> str:
+    ab = " | ".join(a.replace("\n", " ") for a in (card.get("abilities") or []))[:140]
+    face_extra = ""
+    if card.get("linked_faces"):
+        f0 = card["linked_faces"][0]
+        fab = " | ".join(a.replace("\n", " ") for a in (f0.get("abilities") or []))[:75]
+        face_extra = f" // {f0.get('name')} ({f0.get('type')}): {fab}"
+    cmc = card.get("cmc") if card.get("cmc") is not None else "-"
+    if for_craft:
+        qty_note = f"elde {qty}x — craft ile tamamlanabilir" if qty > 0 else "elde 0x — craft gerekir"
+    else:
+        qty_note = f"elde {qty}x"
+    return (
+        f"- {card['name']} [Rol:{bucket_label}] "
+        f"({qty_note}, {card.get('rarity')}, {card.get('mana_cost') or '-'}, CMC:{cmc}, {card.get('type')}): "
+        f"{ab}{face_extra}"
+    )
+
+
+def _pick_from_buckets(
+    buckets: dict[str, list[tuple[float, int, dict[str, Any]]]],
+    quotas: dict[str, int],
+    target_total: int,
+    for_craft: bool = False,
+) -> list[str]:
+    label_map = dict(_CANDIDATE_BUCKETS)
+    picked: list[str] = []
+    used_names: set[str] = set()
+    remainders: dict[str, list[tuple[float, int, dict[str, Any]]]] = {}
+    high_mv_count = 0
+
+    for bkey, _blabel in _CANDIDATE_BUCKETS:
+        items = sorted(buckets.get(bkey, []), key=lambda x: (-x[0], x[2].get("cmc") or 99, x[2]["name"]))
+        q = quotas.get(bkey, 0)
+        kept = 0
+        rem: list[tuple[float, int, dict[str, Any]]] = []
+        for entry in items:
+            _sc, qty, card = entry
+            if card["name_low"] in used_names:
+                continue
+            cmc = int(card.get("cmc") if card.get("cmc") is not None else 0)
+            if bkey == "top_end" and cmc >= 6 and high_mv_count >= 2:
+                rem.append(entry)
+                continue
+            if kept < q:
+                picked.append(_format_candidate_line(card, label_map[bkey], qty, for_craft=for_craft))
+                used_names.add(card["name_low"])
+                kept += 1
+                if bkey == "top_end" and cmc >= 6:
+                    high_mv_count += 1
+            else:
+                rem.append(entry)
+        remainders[bkey] = rem
+
+    # Bos kalan slotlari once interaction/disruption/early/mid sepetlerinden dengeli doldur
+    fill_order = ["interaction", "disruption_utility", "early_threats", "mid_threats", "top_end", "lands"]
+    while len(picked) < target_total:
+        added_any = False
+        for bkey in fill_order:
+            rem = remainders.get(bkey) or []
+            while rem:
+                _sc, qty, card = rem.pop(0)
+                if card["name_low"] in used_names:
+                    continue
+                cmc = int(card.get("cmc") if card.get("cmc") is not None else 0)
+                if bkey == "top_end" and cmc >= 6 and high_mv_count >= 2:
+                    continue
+                picked.append(_format_candidate_line(card, label_map[bkey], qty, for_craft=for_craft))
+                used_names.add(card["name_low"])
+                if bkey == "top_end" and cmc >= 6:
+                    high_mv_count += 1
+                added_any = True
+                break
+            if len(picked) >= target_total:
+                break
+        if not added_any:
+            break
+    return picked
+
+
 def _collect_legal_candidates(
-    card_db: mdata.CardDb,
+    card_db: mdata.CardDb | None,
     inv: dict[str, Any],
     deck_colors: set[str],
     deck_cards_low: set[str],
     legal_sets: set[str] | None,
     banned_low: set[str],
-    owned_limit: int = 40,
-    craft_limit: int = 35,
+    format_name: str = "Standard",
+    owned_limit: int = 48,
+    craft_limit: int = 36,
 ) -> tuple[list[str], list[str]]:
-    """Hedef formatta KESIN YASAL aday kartlari (sahip olunanlar + craft edilebilirler) secer."""
+    """Hedef formatta KESIN YASAL aday kartlari rol/egri/nadirlik dengeli 6 sepette secer."""
+    from app import harness_tools
+
     owned = inv["owned"]
-    color_ids = set()
-    color_map = {"White": 1, "Blue": 2, "Black": 3, "Red": 4, "Green": 5}
-    for c in deck_colors:
-        if c in color_map:
-            color_ids.add(str(color_map[c]))
+    color_codes = _normalize_color_codes(deck_colors)
+    is_paper = (format_name or "Standard").strip().lower().replace(" ", "") in harness_tools.PAPER_FORMATS
+    card_index = harness_tools.get_card_index(Path(inv["game_dir"]))
 
-    rows = card_db.conn.execute(
-        """
-        SELECT c.GrpId, l.Loc AS Name, c.Colors, c.Rarity, c.ExpansionCode
-        FROM Cards c
-        JOIN Localizations_enUS l ON c.TitleId = l.LocId
-        WHERE c.IsToken = 0 AND c.IsPrimaryCard = 1 AND c.IsDigitalOnly = 0
-        ORDER BY c.Rarity DESC, c.GrpId DESC
-        """
-    ).fetchall()
+    owned_buckets: dict[str, list[tuple[float, int, dict[str, Any]]]] = {k: [] for k, _ in _CANDIDATE_BUCKETS}
+    craft_buckets: dict[str, list[tuple[float, int, dict[str, Any]]]] = {k: [] for k, _ in _CANDIDATE_BUCKETS}
 
-    owned_picked: list[str] = []
-    craft_picked: list[str] = []
-    seen: set[str] = set()
-    for r in rows:
-        name = r["Name"]
-        if not name:
+    for card in card_index.primary_cards:
+        low = card["name_low"]
+        if low in deck_cards_low or low in BASIC_LANDS or low in banned_low:
             continue
-        low = name.lower()
-        if low in seen or low in deck_cards_low or low in BASIC_LANDS or low in banned_low:
+        if is_paper and card.get("is_digital_only"):
             continue
-        if legal_sets is not None and r["ExpansionCode"] not in legal_sets:
+        if legal_sets is not None and not (card["sets"] & legal_sets):
             continue
-        card_cols = set(str(r["Colors"] or "").split(",")) - {"", "0"}
-        if card_cols and color_ids and not card_cols.issubset(color_ids):
+        t_low = (card.get("type") or "").lower()
+        if not t_low or any(bad in t_low for bad in ("scheme", "plane ", "vanguard", "conspiracy")):
             continue
-        seen.add(low)
 
-        qty = _lookup_owned(name, owned)
-        if qty > 0 and len(owned_picked) < owned_limit:
-            info = card_db.card(r["GrpId"])
-            if info:
-                ab = " | ".join(a.replace("\n", " ") for a in (info.get("abilities") or []))[:160]
-                owned_picked.append(
-                    f"- {name} (elde {qty}x, {info.get('rarity')}, {info.get('manaCost') or '-'}, {info.get('type')}): {ab}"
-                )
-        elif qty == 0 and len(craft_picked) < craft_limit and (r["Rarity"] or 0) >= 3:
-            info = card_db.card(r["GrpId"])
-            if info:
-                ab = " | ".join(a.replace("\n", " ") for a in (info.get("abilities") or []))[:160]
-                craft_picked.append(
-                    f"- {name} (elde 0x, {info.get('rarity')}, {info.get('manaCost') or '-'}, {info.get('type')}): {ab}"
-                )
+        is_land = "land" in t_low
+        card_cols = set(card.get("colors") or [])
+        card_ci = set(card.get("color_identity") or [])
+        if color_codes:
+            if is_land:
+                # Tek renkli destelerde cok renkli topraklari disla; 2+ renkli destelerde uyumlu dual'lari al
+                if card_ci and not card_ci.issubset(color_codes):
+                    continue
+                if len(color_codes) == 1 and len(card_ci) >= 2:
+                    continue
+            else:
+                if card_cols and not card_cols.issubset(color_codes):
+                    continue
+                if not card_cols and card_ci and not card_ci.issubset(color_codes):
+                    continue
 
-        if len(owned_picked) >= owned_limit and len(craft_picked) >= craft_limit:
-            break
+        bucket = _classify_candidate_bucket(card)
+        qty = _lookup_owned(card["name"], owned)
+        rarity = card.get("rarity") or "unknown"
+        if qty > 0:
+            sc = _score_candidate(card, bucket, qty, for_owned=True)
+            owned_buckets[bucket].append((sc, qty, card))
+        # Craft havuzuna hem 0x kartlar hem de 1-2x sahip olunan Rare/Mythic veya toprak yukseltmeleri girsin
+        if qty == 0 or (qty in (1, 2) and (rarity in ("rare", "mythic") or is_land)):
+            sc_c = _score_candidate(card, bucket, qty, for_owned=False)
+            craft_buckets[bucket].append((sc_c, qty, card))
+
+    owned_picked = _pick_from_buckets(owned_buckets, _OWNED_BUCKET_QUOTAS, owned_limit, for_craft=False)
+    craft_picked = _pick_from_buckets(craft_buckets, _CRAFT_BUCKET_QUOTAS, craft_limit, for_craft=True)
     return owned_picked, craft_picked
 
 
@@ -948,36 +1192,72 @@ def generate_deck_recommendations(
     cache_warning = _check_cache_freshness(ref_main, inv["owned"])
     target_format = format_name or detected_fmt or "Standard"
 
+    from app import harness_tools
+
+    card_index = harness_tools.get_card_index(Path(inv["game_dir"]))
     card_db = mdata.CardDb(Path(inv["game_dir"]))
+    cur_total = sum(ref_main.values())
+    lands_cnt = creatures_cnt = spells_cnt = other_cnt = 0
+    curve_buckets: Counter[int] = Counter()
     try:
         legal_sets, banned_low = _get_format_rules(target_format, card_db)
-        deck_colors: set[str] = set()
+        deck_color_codes: set[str] = set()
         deck_card_lines: list[str] = []
+        changeling_cards: list[str] = []
         for cname, qty in sorted(ref_main.items()):
-            row = card_db.conn.execute(
-                """
-                SELECT c.GrpId FROM Cards c
-                JOIN Localizations_enUS l ON c.TitleId = l.LocId
-                WHERE l.Loc = ? ORDER BY c.IsPrimaryCard DESC, c.IsToken ASC LIMIT 1
-                """,
-                (cname,),
-            ).fetchone()
-            if row:
-                info = card_db.card(row["GrpId"])
-                if info:
-                    deck_colors.update(info.get("colors") or [])
-                    ab = " | ".join(a.replace("\n", " ") for a in (info.get("abilities") or []))[:200]
-                    deck_card_lines.append(
-                        f"- {qty}x {cname} [{info.get('manaCost') or ''}] {info.get('type')}: {ab}"
-                    )
-                    continue
+            info = card_index.lookup(cname)
+            if info:
+                t_low = (info.get("type") or "").lower()
+                if "changeling" in (info.get("_search_text") or ""):
+                    changeling_cards.append(cname)
+                if cname.lower() in BASIC_LANDS or "land" in t_low:
+                    lands_cnt += qty
+                    deck_color_codes.update(info.get("color_identity") or [])
+                else:
+                    if "creature" in t_low:
+                        creatures_cnt += qty
+                    elif "instant" in t_low or "sorcery" in t_low:
+                        spells_cnt += qty
+                    else:
+                        other_cnt += qty
+                    cmc = info.get("cmc")
+                    if cmc is not None:
+                        curve_buckets[min(int(cmc), 5)] += qty
+                    deck_color_codes.update(info.get("colors") or info.get("color_identity") or [])
+                ab = " | ".join(a.replace("\n", " ") for a in (info.get("abilities") or []))[:200]
+                face_txt = ""
+                if info.get("linked_faces"):
+                    f0 = info["linked_faces"][0]
+                    fab = " | ".join(a.replace("\n", " ") for a in (f0.get("abilities") or []))[:140]
+                    face_txt = f" // {f0.get('name')} [{f0.get('mana_cost') or '-'}] {f0.get('type')}: {fab}"
+                deck_card_lines.append(
+                    f"- {qty}x {cname} [{info.get('mana_cost') or '-'}] {info.get('type')}: {ab}{face_txt}"
+                )
+                continue
             deck_card_lines.append(f"- {qty}x {cname}")
 
+        deck_colors = {_CODE_TO_COLOR_NAME.get(c, c) for c in deck_color_codes}
         owned_candidates, craft_candidates = _collect_legal_candidates(
-            card_db, inv, deck_colors, {k.lower() for k in ref_main}, legal_sets, banned_low
+            card_db,
+            inv,
+            deck_color_codes,
+            {k.lower() for k in ref_main},
+            legal_sets,
+            banned_low,
+            format_name=target_format,
         )
     finally:
         card_db.conn.close()
+
+    curve_str = ", ".join(
+        f"{f'{mv}+M' if mv == 5 else f'{mv}M'}:{curve_buckets[mv]}"
+        for mv in range(0, 6)
+        if curve_buckets.get(mv, 0) > 0
+    ) or "-"
+    role_summary_line = (
+        f"Deste Yapisi: Toplam {cur_total} kart | Toprak: {lands_cnt} | Yaratik: {creatures_cnt} | "
+        f"Instant/Sorcery: {spells_cnt} | Enchantment/Artifact/PW: {other_cnt} | Mana Egrisi: {curve_str}"
+    )
 
     # Bu desteyle oynanan son maclardan gercek performans & kocluk notlarini topla
     recent_matches = db.list_matches(limit=10, deck_name=deck_name)
@@ -1045,12 +1325,19 @@ def generate_deck_recommendations(
     wc = inv["wildcards"]
     prompt_parts = [
         f"Hedef Format: {target_format}",
-        f"Deste Adi: {deck_name} (Toplam {sum(ref_main.values())} kart | Renkler: {', '.join(sorted(deck_colors)) or 'Bilinmiyor'})",
+        f"Deste Adi: {deck_name} (Toplam {cur_total} kart | Renkler: {', '.join(sorted(deck_colors)) or 'Bilinmiyor'})",
+        role_summary_line,
         f"Son Mac Performansi: {wins}G / {losses}M ({len(recent_matches)} mac)",
         f"Wildcard Butcesi: {wc['mythic']} Mythic, {wc['rare']} Rare, {wc['uncommon']} Uncommon, {wc['common']} Common",
         "\n=== MEVCUT DESTE LISTESI VE KART METINLERI ===",
         "\n".join(deck_card_lines),
     ]
+    if changeling_cards:
+        prompt_parts.append(
+            f"OTOMATIK SINERJI NOTU: Destede 'Changeling' ozellikli kartlar ({', '.join(changeling_cards)}) var; "
+            "bunlar Demon dahil TUM yaratik tiplerini sayar (Unholy Annex vb. tip bagimli kartlarla dogrudan kombodur, "
+            "siradan mana kaynagi sanip rastgele kesme)."
+        )
     if chat_lines:
         prompt_parts.append("\n=== KULLANICININ SOHBET TERCIHLERI VE YONLENDIRMESI (YUKSEK ONCELIK) ===")
         prompt_parts.append(
@@ -1071,20 +1358,49 @@ def generate_deck_recommendations(
         prompt_parts.append(f"\n=== {target_format} YASAL — CRAFT EDILEBILIR YUKSELTME ADAYLARI (EKONOMIK / TAM META) ===")
         prompt_parts.append("\n".join(craft_candidates))
 
+    if cur_total > 60:
+        diff60 = cur_total - 60
+        sixty_rule = (
+            f"- KRITIK (60 KART KURALI): Mevcut deste {cur_total} kart! Her kademede TAM 60 KARTA inmek icin "
+            f"cikarilan kartlarin toplam adedi (sum(cuts.qty)), eklenen kartlarin toplam adedinden (sum(adds.qty)) "
+            f"TAM {diff60} FAZLA olmalidir (sum(cuts.qty) - sum(adds.qty) == {diff60})."
+        )
+    elif cur_total < 60:
+        diff60 = 60 - cur_total
+        sixty_rule = (
+            f"- KRITIK (60 KART KURALI): Mevcut deste {cur_total} kart! Her kademede TAM 60 KARTA cikmak icin "
+            f"eklenen kartlarin toplam adedi (sum(adds.qty)), cikarilan kartlarin toplam adedinden (sum(cuts.qty)) "
+            f"TAM {diff60} FAZLA olmalidir (sum(adds.qty) - sum(cuts.qty) == {diff60})."
+        )
+    else:
+        sixty_rule = (
+            "- KRITIK (60 KART KURALI): Her kademede cikarilan toplam kart sayisi (sum(cuts.qty)) ile "
+            "eklenen toplam kart sayisi (sum(adds.qty)) ESIT olsun ki deste TAM 60 kart kalsin."
+        )
+
     prompt_parts.append(
         "\nGorev:\n"
-        "Bu deste icin 3 kademeli yukseltme plani hazirla:\n"
-        "1. 'zero_wc' (0 Wildcard - Hemen Test): SADECE 'KULLANICININ KOLEKSIYONUNDAKI ADAY KARTLAR' "
-        "listesinden veya mevcut destedeki kartlarin kopya sayisini degistirerek (eldeki kopya sayisini asmadan) degisiklik oner.\n"
-        "2. 'budget' (Ekonomik Yukseltme): Yukaridaki iki yasal aday listesinden az sayida wildcard harcayarak en yuksek etkiyi veren degisiklikler.\n"
-        "3. 'full_meta' (Tam Hedef / Meta): Yukaridaki iki yasal aday listesinden en guclu optimize degisiklikler.\n"
+        "Bu deste icin birbirinden NET BICIMDE AYRISAN 3 kademeli yukseltme plani hazirla:\n"
+        "1. 'zero_wc' (0 Wildcard - Hemen Test): YALNIZCA 'KULLANICININ KOLEKSIYONUNDAKI ADAY KARTLAR' "
+        "listesinden veya mevcut destedeki kartlarin kopya sayisini degistirerek (eldeki kopya sayisini asmadan) "
+        "0 Wildcard harcayarak en iyi listeyi uret.\n"
+        "2. 'budget' (Ekonomik Yukseltme): 'CRAFT EDILEBILIR YUKSELTME ADAYLARI' listesindeki 0x veya 1-2x guclu "
+        "Rare/Mythic kartlardan (veya mevcut destedeki 1-3 kopyali ana tehditleri 4'e tamamlamaktan) yararlanarak "
+        "az sayida (1-4) wildcard ile en yuksek etkiyi veren yukseltmeyi oner. Koleksiyon zaten cok zenginse gereksiz "
+        "zayif kart craft etme, ancak gercek guc artisi saglayan craft'lari 'budget' kademesinde one cikar.\n"
+        "3. 'full_meta' (Tam Hedef / Meta): 'CRAFT EDILEBILIR YUKSELTME ADAYLARI' listesindeki en guclu 0x veya 1-2x "
+        "Rare/Mythic/dual toprak hedeflerini + sahip olunan adaylari birlestirerek 'budget' kademesinden daha ileri "
+        "ve farkli bir hedef meta listesi sun. 3 kademe ASLA ayni listeyi tekrar etmesin!\n"
         "KRITIK KURALLAR:\n"
         "- YALNIZCA yukarida verilen iki yasal aday listesindeki kartlari veya mevcut destedeki kartlari oner. "
         "Bu listelerin disindan eski/rotasyon disi kart KESINLIKLE onerme!\n"
         "- YALNIZCA mevcut destede gercekten bulunan kartlari cikar (destede olmayan karti asla 'cuts' icine yazma).\n"
         "- Temel topraklar haric hicbir kartin toplam kopya sayisi 4'u GECEMEZ (destede zaten 4 kopya olan bir karti 'adds' icine yazma!).\n"
         "- Onceki iterasyonda cikarilan kartlari, yeni surumun performansi acikca dusmedikce geri ekleme (kisir donguye girme).\n"
-        "- Her kademede cikarilan toplam kart sayisi (cuts) ile eklenen toplam kart sayisi (adds) ESIT olsun ki deste tam 60 kart kalsin.\n"
+        f"{sixty_rule}\n"
+        "- KOMBO & SINERJI KORUMA: Mevcut destedeki yaratik/tip sinerjilerini (or. Changeling + Demon, Room iki yuzleri vb.) "
+        "ve mana dengesini koru. Yaratik sayisi dusuk bir desteye sacrifice motoru isteyen agir kartlar yigma; "
+        "aggro/midrange destede topragi gereksiz kesip 5-6 manalik agir kartlar doldurma.\n"
         "- Kart adlarini tam Ingilizce MTG Arena adiyla yaz."
     )
 
@@ -1095,11 +1411,12 @@ def generate_deck_recommendations(
         model=model,
         system_instruction=(
             "Sen uzman bir Magic: The Gathering deste kurucu (deckbuilder) ve meta analistisin. "
-            "Verilen deste listesi, gercek mac gecmisi, koleksiyon ve wildcard butcesine gore "
-            "somut, dengeli ve tam 60 karti koruyan Turkce deste yukseltme onerileri uretirsin."
+            "Verilen deste listesi, kart metinleri, rol dagilimi, gercek mac gecmisi, koleksiyon ve wildcard butcesine gore "
+            "somut, dengeli, sinerjiyi koruyan ve tam 60 karti tutturan Turkce deste yukseltme onerileri uretirsin."
         ),
         user_input="\n".join(prompt_parts),
         schema=DECK_ADVICE_SCHEMA,
+        task="strategy",
     )
 
     # Her kademe icin gercek 60 kartlik listeyi, wildcard maliyetini ve FORMAT YASALLIGINI deterministik dogrula!

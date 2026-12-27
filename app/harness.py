@@ -78,6 +78,49 @@ def _format_mana_curve(ref_main: Counter[str], card_index: harness_tools.CardInd
     return " | ".join(parts)
 
 
+def _format_deck_roles(ref_main: Counter[str], card_index: harness_tools.CardIndex) -> str:
+    lands = creatures = spells = other = 0
+    for name, qty in ref_main.items():
+        card = card_index.lookup(name)
+        t_low = (card.get("type") or "").lower() if card else ""
+        if name.lower() in harness_tools.BASIC_LANDS or "land" in t_low:
+            lands += qty
+        elif "creature" in t_low:
+            creatures += qty
+        elif "instant" in t_low or "sorcery" in t_low:
+            spells += qty
+        else:
+            other += qty
+    return f"Toprak:{lands} | Yaratik:{creatures} | Buyu(Inst/Sorc):{spells} | Diger(Ench/Art/PW):{other}"
+
+
+def _format_deck_card_summary(ref_main: Counter[str], card_index: harness_tools.CardIndex, max_cards: int = 24) -> list[str]:
+    out: list[str] = []
+    ordered = sorted(
+        ref_main.items(),
+        key=lambda kv: (kv[0].lower() in harness_tools.BASIC_LANDS, kv[0].lower()),
+    )
+    for name, qty in ordered:
+        if name.lower() in harness_tools.BASIC_LANDS:
+            continue
+        card = card_index.lookup(name)
+        if not card:
+            out.append(f"- {qty}x {name}")
+        else:
+            mc = card.get("mana_cost") or "-"
+            ctype = card.get("type") or ""
+            ab = " | ".join(a.replace("\n", " ") for a in (card.get("abilities") or []))[:130]
+            face_parts: list[str] = []
+            for f in (card.get("linked_faces") or [])[:1]:
+                fab = " | ".join(a.replace("\n", " ") for a in (f.get("abilities") or []))[:90]
+                face_parts.append(f"// {f.get('name')} [{f.get('mana_cost') or '-'}] {f.get('type')}: {fab}")
+            suffix = (" " + " ".join(face_parts)) if face_parts else ""
+            out.append(f"- {qty}x {name} [{mc}] {ctype}: {ab}{suffix}")
+        if len(out) >= max_cards:
+            break
+    return out
+
+
 def _build_context_snapshot(
     deck_family: str,
     concrete_deck: str,
@@ -103,7 +146,12 @@ def _build_context_snapshot(
             for name, qty in sorted(ref_main.items(), key=lambda kv: (kv[0].lower() in harness_tools.BASIC_LANDS, kv[0].lower()))
         )
         lines.append(f"Mevcut Deste ({sum(ref_main.values())} kart): {deck_str}")
+        lines.append(f"Rol Dagilimi: {_format_deck_roles(ref_main, card_index)}")
         lines.append(f"Mana Egrisi: {_format_mana_curve(ref_main, card_index)}")
+        card_summary = _format_deck_card_summary(ref_main, card_index)
+        if card_summary:
+            lines.append("Deste Kart Ozeti (kombo ve alt-tipleri koru):")
+            lines.extend(card_summary)
     else:
         lines.append("Mevcut Deste: Kart listesi bulunamadi.")
 
@@ -350,7 +398,7 @@ async def _call_create(client: Any, kwargs: dict[str, Any], candidates: list[str
         call_kwargs = dict(kwargs)
         call_kwargs["model"] = mdl
         call_kwargs["timeout"] = step_timeout
-        merged_cfg = dict(coach._generation_config(mdl))
+        merged_cfg = dict(coach._generation_config(mdl, task="chat"))
         if isinstance(call_kwargs.get("generation_config"), dict):
             merged_cfg.update(call_kwargs["generation_config"])
         if merged_cfg:

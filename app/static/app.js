@@ -988,6 +988,19 @@ function renderMatchDetail(m) {
   renderDeck(m);
 }
 
+function renderFallbackModelBadge(actualModel, configuredModel) {
+  if (
+    actualModel === "gemini-3.5-flash-lite" &&
+    configuredModel &&
+    configuredModel !== "gemini-3.5-flash-lite"
+  ) {
+    return `<span class="badge badge-warn fallback-model-pill" title="Seçili model (${escapeHtml(
+      configuredModel
+    )}) yoğunluk/kota nedeniyle yanıt veremediği için yedek Flash-Lite kullanıldı">⚡ Yedek model</span>`;
+  }
+  return "";
+}
+
 function renderCoachPanel(m) {
   const a = m.analysis;
   $("coachLoading").classList.add("hidden");
@@ -1004,7 +1017,8 @@ function renderCoachPanel(m) {
   $("coachEmpty").classList.add("hidden");
   $("coachResult").classList.remove("hidden");
   $("analyzeBtn").textContent = "↻ Yeniden Analiz Et";
-  $("coachModelInfo").textContent = `Analiz modeli: ${a.model} • ${fmtDate(a.created_at)}`;
+  const fbBadge = renderFallbackModelBadge(a.model, state.matchModel);
+  $("coachModelInfo").innerHTML = `Analiz modeli: ${escapeHtml(a.model)} ${fbBadge} • ${escapeHtml(fmtDate(a.created_at))}`;
 
   $("coachVerdict").innerHTML = richText(a.verdict || "");
   $("coachTakeaway").innerHTML = richText(a.single_takeaway || "");
@@ -1791,10 +1805,11 @@ function renderCrossInsightInto(el, ins, selectedDeck = "", familyMatches = null
     }
   }
   const deckBadge = ins.deck_name ? `${escapeHtml(ins.deck_name)} • ` : "Tüm Desteler • ";
+  const fbInsBadge = renderFallbackModelBadge(ins.model, state.strategyModel);
   el.innerHTML = `
     ${staleBanner}
     <div class="takeaway-card">
-      <div class="card-kicker">TEK ANA ÖNERİ (${deckBadge}${ins.match_ids.length} MAÇ • ${escapeHtml(ins.model)})</div>
+      <div class="card-kicker" style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">TEK ANA ÖNERİ (${deckBadge}${ins.match_ids.length} MAÇ • ${escapeHtml(ins.model)}) ${fbInsBadge}</div>
       <p style="font-size:1.05rem;font-weight:700">${richText(ins.one_recommendation)}</p>
       <p style="margin-top:8px;color:#c9d5e3">${richText(ins.why_it_matters)}</p>
     </div>
@@ -2455,10 +2470,11 @@ function renderDeckRecommendationInto(el, rec, deckName, familyMatches = null) {
     })
     .join("");
 
+  const fbRecBadge = renderFallbackModelBadge(rec.model, state.strategyModel);
   el.innerHTML = `
     ${warnHtml}
     <div class="verdict-card">
-      <div class="card-kicker">DESTE TEŞHİSİ (${escapeHtml(rec.deck_name)} • ${escapeHtml(rec.format_name || "Standard")} • ${escapeHtml(rec.model)})</div>
+      <div class="card-kicker" style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">DESTE TEŞHİSİ (${escapeHtml(rec.deck_name)} • ${escapeHtml(rec.format_name || "Standard")} • ${escapeHtml(rec.model)}) ${fbRecBadge}</div>
       <p>${richText(rec.diagnosis)}</p>
     </div>
     ${tiersHtml}

@@ -38,7 +38,14 @@ SYSTEM_INSTRUCTION = (
     "mutlaka kontrol et. Ayrica yalnizca Flying veya Reach sahibi yaratiklar ucan yaratiklari bloklayabilir; "
     "'can't block' ozelligi olan yaratiklar blok yapamaz.\n"
     "7. Coklu mac ozetlerinde maclara keyfi 'Mac 1, Mac 2' gibi numaralar yerine baslikta verilen tarih/saat "
-    "veya '#ID' etiketiyle (or. '08.12 22:17 (#2)') atifta bulun."
+    "veya '#ID' etiketiyle (or. 'YYYY-AA-GG SS:DD (#ID)') atifta bulun. "
+    "Asla metinde gecmeyen bir tarih veya mac #ID uydurma; yalnizca baslikta verilen gercek tarih ve #ID'yi kullan.\n"
+    "8. Kart Metni, Hedef, Zamanlama ve Kazanan Hamle Dogrulamasi (KRITIK): Bir kartin hedefleyemeyecegi bir seyi "
+    "hedeflemesini ASLA onerme ('each opponent' yaratik vuramaz, 'mana value 2 or less' 3+ MV hedefleyemez, "
+    "'destroy target permanent' stack'teki buyuyu counter'layamaz, 'Sorcery' rakip turunda oynanamaz). "
+    "Alt tipleri ve ozel anahtar kelimeleri (Changeling = Demon dahil tum yaratik tipleri, iki yuzlu/Room kartlarin "
+    "her iki yuzu vb.) mutlaka 'Kart Referansi' metninden kontrol et. Oyunu o tur veya hemen ardindan kazandiran "
+    "(lethal hasar / rakip pes) hamleyi asla hata diye elestirme."
 )
 
 MATCH_ANALYSIS_SCHEMA: dict[str, Any] = {
@@ -168,10 +175,22 @@ def _make_client() -> genai.Client:
     )
 
 
-def _generation_config(model: str) -> dict[str, Any]:
-    """Gemini 4 modellerinde gereksiz uzun dusunme suresini kismak icin thinking_level='low' kullanir."""
+def _generation_config(model: str, task: str = "match") -> dict[str, Any]:
+    """Model ve gorev turune gore thinking_level ayarlar.
+
+    - Gemini 4 modelleri: hiz/kalite dengesi icin 'low'.
+    - Gemini 3.5 Flash-Lite ve 3.x Flash modelleri: varsayilan minimal (neredeyse kapali) oldugundan
+      kural dogrulugu icin match/qa/chat -> 'low', strategy (ozet + kart onerisi) -> 'medium'.
+    """
     if model.startswith("gemini-4-"):
         return {"thinking_level": "low"}
+    if model.startswith((
+        "gemini-3.5-flash-lite",
+        "gemini-3.6-flash",
+        "gemini-3.8-flash",
+        "gemini-3.1-flash-lite",
+    )):
+        return {"thinking_level": "medium" if task == "strategy" else "low"}
     return {}
 
 
@@ -464,7 +483,7 @@ def get_quota_status() -> dict[str, Any]:
     }
 
 
-def _call_interaction(client: genai.Client, **kwargs):
+def _call_interaction(client: genai.Client, *, task: str = "match", **kwargs):
     """Interactions API cagrisini sert zaman asimi + 503/timeout durumunda otomatik yedek model gecisiyle calistirir.
 
     Donus: (interaction, actual_model)
@@ -482,11 +501,12 @@ def _call_interaction(client: genai.Client, **kwargs):
     last_exc: Exception | None = None
     for idx, mdl in enumerate(candidates):
         has_fallback = idx + 1 < len(candidates)
-        hard_timeout = 20.0 if has_fallback else 45.0
+        default_hard_timeout = 55.0 if task == "strategy" else 45.0
+        hard_timeout = 20.0 if has_fallback else default_hard_timeout
         call_kwargs = dict(kwargs)
         call_kwargs["model"] = mdl
         call_kwargs["timeout"] = hard_timeout
-        gen_cfg = _generation_config(mdl)
+        gen_cfg = _generation_config(mdl, task=task)
         if gen_cfg:
             call_kwargs["generation_config"] = gen_cfg
         else:
@@ -553,11 +573,13 @@ def _call_json_interaction(
     system_instruction: str,
     user_input: str,
     schema: dict[str, Any],
+    task: str = "match",
 ) -> tuple[dict, str | None, str]:
     """Schema-constrained response_format yerine prompt tabanli JSON kullanir (503 hatalarini onler)."""
     schema_str = json.dumps(schema, ensure_ascii=False)
     interaction, actual_model = _call_interaction(
         client,
+        task=task,
         model=model,
         system_instruction=(
             system_instruction
@@ -581,6 +603,7 @@ def analyze_match(match: dict, model_override: str | None = None) -> dict:
         system_instruction=SYSTEM_INSTRUCTION,
         user_input=f"Asagidaki MTG Arena macini ayrintili incele ve kocluk raporu uret:\n\n{prompt}",
         schema=MATCH_ANALYSIS_SCHEMA,
+        task="match",
     )
     return db.save_analysis(match["id"], actual_model, interaction_id, parsed)
 
@@ -613,9 +636,54 @@ def ask_match_question(match: dict, question: str, model_override: str | None = 
             f"{prompt}\n\nSORU: {question}"
         )
 
-    interaction, actual_model = _call_interaction(client, **kwargs)
+    interaction, actual_model = _call_interaction(client, task="qa", **kwargs)
     answer = (interaction.output_text or "").strip()
     return db.save_qa(match["id"], question, answer, actual_model, getattr(interaction, "id", None))
+
+
+def _build_deck_card_reference(matches: list[dict]) -> str:
+    """Gonderilen maclardaki en guncel deck_list + card_texts verisinden kisa kart referansi uretir."""
+    basics = {"swamp", "forest", "plains", "island", "mountain", "wastes"}
+    merged_texts: dict[str, dict[str, Any]] = {}
+    latest_deck_list: list[dict[str, Any]] = []
+    for m in matches:
+        if not latest_deck_list and (m.get("deck_list") or []):
+            latest_deck_list = list(m.get("deck_list") or [])
+        for k, v in (m.get("card_texts") or {}).items():
+            if k not in merged_texts and isinstance(v, dict):
+                merged_texts[k] = v
+
+    lines: list[str] = []
+    seen_low: set[str] = set()
+    for entry in latest_deck_list:
+        cname = (entry.get("name") or "").strip()
+        if not cname:
+            continue
+        low = cname.lower()
+        if low in seen_low or low in basics:
+            continue
+        seen_low.add(low)
+        info = merged_texts.get(cname) or next(
+            (v for k, v in merged_texts.items() if k.lower() == low),
+            None,
+        )
+        qty = entry.get("qty", 1)
+        if info:
+            mc = info.get("manaCost") or "-"
+            ctype = info.get("type") or ""
+            ab = " | ".join(a.replace("\n", " ") for a in (info.get("abilities") or []))[:160]
+            if ab:
+                lines.append(f"- {qty}x {cname} [{mc}] {ctype} — {ab}")
+            else:
+                lines.append(f"- {qty}x {cname} [{mc}] {ctype}")
+        else:
+            lines.append(f"- {qty}x {cname}")
+        if len(lines) >= 28:
+            break
+
+    if not lines:
+        return ""
+    return "=== DESTE KART REFERANSI ===\n" + "\n".join(lines)
 
 
 def synthesize_matches(
@@ -653,8 +721,11 @@ def synthesize_matches(
         if deck_name
         else ""
     )
+    card_ref_block = _build_deck_card_reference(matches)
+    card_ref_section = f"{card_ref_block}\n\n" if card_ref_block else ""
     prompt = (
         f"{deck_ctx}"
+        f"{card_ref_section}"
         "Asagidaki son MTG Arena maclarini birlikte degerlendir ve oyuncunun en hizli gelismesi icin "
         "hepsini birlestiren TEK bir ana kocluk onerisi ile tekrarlayan kaliplari cikar:\n\n"
         + "\n\n".join(blocks)
@@ -666,5 +737,6 @@ def synthesize_matches(
         system_instruction=SYSTEM_INSTRUCTION,
         user_input=prompt,
         schema=CROSS_INSIGHT_SCHEMA,
+        task="strategy",
     )
     return db.save_cross_insight([m["id"] for m in matches], actual_model, parsed, deck_name=deck_name)
