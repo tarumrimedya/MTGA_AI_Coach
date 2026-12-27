@@ -2928,6 +2928,38 @@ async function loadDeckChat(family, scope, loadTok) {
   }
 }
 
+function appendChatErrorWithRetry(scope, els, tempUserEl, message, errText, trace) {
+  const errEl = document.createElement("div");
+  errEl.className = "chat-bubble assistant is-error";
+  const traceHtml = renderToolTraceHtml(trace);
+  errEl.innerHTML = `
+    ${traceHtml}
+    <div class="chat-bubble-body">⚠ ${escapeHtml(errText || "Bilinmeyen bir hata oluştu.")}</div>
+    <div class="chat-retry-bar">
+      <button type="button" class="btn btn-gold btn-xs chat-retry-btn">↻ Tekrar Dene</button>
+      <button type="button" class="btn btn-secondary btn-xs chat-edit-retry-btn">✎ Düzenle</button>
+    </div>
+  `;
+  errEl.querySelector(".chat-retry-btn")?.addEventListener("click", () => {
+    if (state.chatBusy[scope]) return;
+    errEl.remove();
+    tempUserEl?.remove();
+    sendDeckChat(scope, message);
+  });
+  errEl.querySelector(".chat-edit-retry-btn")?.addEventListener("click", () => {
+    if (state.chatBusy[scope]) return;
+    errEl.remove();
+    tempUserEl?.remove();
+    if (els.input) {
+      els.input.value = message;
+      els.input.focus();
+    }
+  });
+  els.messages.appendChild(errEl);
+  els.messages.scrollTop = els.messages.scrollHeight;
+  return errEl;
+}
+
 async function sendDeckChat(scope, textOverride = null) {
   const { family, concreteDeck } = state.overviewCtx;
   if (!family) return;
@@ -2962,6 +2994,7 @@ async function sendDeckChat(scope, textOverride = null) {
 
   const liveTrace = [];
   let savedDone = false;
+  let gotError = false;
 
   try {
     const resp = await fetch("/api/deck-chat/stream", {
@@ -3022,24 +3055,39 @@ async function sendDeckChat(scope, textOverride = null) {
             els.messages.scrollTop = els.messages.scrollHeight;
           }
         } else if (ev.type === "error") {
+          gotError = true;
           if (state.overviewCtx.family !== family || state.chatLoadToken !== streamTok) continue;
           showToast(ev.message, 5500);
-          els.messages.appendChild(
-            renderChatMessageEl(
-              { role: "assistant", content: `⚠ ${ev.message}`, tool_trace: liveTrace },
-              `err:${Date.now()}`
-            )
-          );
+          appendChatErrorWithRetry(scope, els, tempUserEl, message, ev.message, liveTrace);
         }
       }
+    }
+    if (!savedDone && !gotError && state.overviewCtx.family === family && state.chatLoadToken === streamTok) {
+      gotError = true;
+      appendChatErrorWithRetry(
+        scope,
+        els,
+        tempUserEl,
+        message,
+        "Bağlantı beklenmedik şekilde kesildi.",
+        liveTrace
+      );
     }
   } catch (err) {
     if (err.name === "AbortError") {
       showToast("Sohbet isteği durduruldu.");
-      if (!savedDone) tempUserEl.remove();
+      if (!savedDone) {
+        tempUserEl.remove();
+        if (els.input && !els.input.value.trim()) {
+          els.input.value = message;
+        }
+      }
     } else {
       showToast(`Sohbet hatası: ${err.message}`, 5000);
-      if (!savedDone) tempUserEl.remove();
+      if (!savedDone && !gotError && state.overviewCtx.family === family && state.chatLoadToken === streamTok) {
+        gotError = true;
+        appendChatErrorWithRetry(scope, els, tempUserEl, message, err.message, liveTrace);
+      }
     }
   } finally {
     if (state.chatAbort[scope] === ctrl) {
