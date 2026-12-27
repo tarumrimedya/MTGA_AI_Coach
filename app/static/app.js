@@ -1721,12 +1721,8 @@ function renderDeckFamilyView(container, tree, initialActiveName = "") {
 
     panel.querySelector("#ovCopySelectedDeckBtn")?.addEventListener("click", async () => {
       if (!v.arena_export) return;
-      try {
-        await navigator.clipboard.writeText(v.arena_export);
-        showToast(`${v.name} Arena Import listesi kopyalandı!`);
-      } catch {
-        showToast("Panoya kopyalanamadı.");
-      }
+      const ok = await copyTextSafe(v.arena_export);
+      showToast(ok ? `${v.name} Arena Import listesi kopyalandı!` : "Panoya kopyalanamadı.");
     });
   }
 
@@ -2404,12 +2400,8 @@ function renderDeckRecommendationInto(el, rec, deckName, familyMatches = null) {
         const exportName = t.export_name || `${rec.deck_name || "Deck"}_${suffix}`;
         text = `About\nName ${exportName}\n\n${text}`;
       }
-      try {
-        await navigator.clipboard.writeText(text);
-        showToast("Deste adı dahil 60 kartlık MTGA Import listesi kopyalandı!");
-      } catch {
-        showToast("Panoya kopyalanamadı.");
-      }
+      const ok = await copyTextSafe(text);
+      showToast(ok ? "Deste adı dahil 60 kartlık MTGA Import listesi kopyalandı!" : "Panoya kopyalanamadı.");
     });
   });
 }
@@ -2827,8 +2819,14 @@ function renderChatDraftHtml(draft, key) {
 function renderChatMessageEl(msg, idxKey) {
   const div = document.createElement("div");
   div.className = `chat-bubble ${msg.role === "user" ? "user" : "assistant"}`;
+  const rawContent = msg.content || "";
   if (msg.role === "user") {
-    div.innerHTML = `<div class="chat-bubble-body">${escapeHtml(msg.content)}</div>`;
+    div.innerHTML = `
+      <div class="chat-bubble-body">${escapeHtml(rawContent)}</div>
+      <div class="chat-bubble-footer" style="justify-content:flex-end">
+        <button type="button" class="btn btn-secondary btn-xs chat-copy-msg-btn" title="Mesajı kopyala">📋 Kopyala</button>
+      </div>
+    `;
   } else {
     const traceHtml = renderToolTraceHtml(msg.tool_trace);
     const draftHtml = msg.deck_draft ? renderChatDraftHtml(msg.deck_draft, idxKey) : "";
@@ -2837,11 +2835,18 @@ function renderChatMessageEl(msg, idxKey) {
     if (msg.created_at) metaParts.push(fmtDate(msg.created_at));
     div.innerHTML = `
       ${traceHtml}
-      <div class="chat-bubble-body">${formatChatText(msg.content)}</div>
+      <div class="chat-bubble-body">${formatChatText(rawContent)}</div>
       ${draftHtml}
-      ${metaParts.length ? `<div class="chat-bubble-meta">${escapeHtml(metaParts.join(" • "))}</div>` : ""}
+      <div class="chat-bubble-footer">
+        <span class="chat-bubble-meta">${escapeHtml(metaParts.join(" • "))}</span>
+        <button type="button" class="btn btn-secondary btn-xs chat-copy-msg-btn" title="Mesajı kopyala">📋 Kopyala</button>
+      </div>
     `;
   }
+  div.querySelector(".chat-copy-msg-btn")?.addEventListener("click", async () => {
+    const ok = await copyTextSafe(rawContent);
+    showToast(ok ? "Mesaj panoya kopyalandı!" : "Panoya kopyalanamadı.");
+  });
   return div;
 }
 
@@ -2852,12 +2857,8 @@ function bindChatCopyButtons(container) {
     btn.addEventListener("click", async () => {
       const draft = state.chatDrafts.get(btn.dataset.draftKey);
       if (!draft?.arena_export) return;
-      try {
-        await navigator.clipboard.writeText(draft.arena_export);
-        showToast(`${draft.export_name || "Taslak"} Arena Import listesi kopyalandı!`);
-      } catch {
-        showToast("Panoya kopyalanamadı.");
-      }
+      const ok = await copyTextSafe(draft.arena_export);
+      showToast(ok ? `${draft.export_name || "Taslak"} Arena Import listesi kopyalandı!` : "Panoya kopyalanamadı.");
     });
   });
 

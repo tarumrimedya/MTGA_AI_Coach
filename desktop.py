@@ -309,6 +309,7 @@ def _run_ui_mode() -> None:
             height=860,
             min_size=(960, 620),
             background_color="#0b0f14",
+            text_select=True,
             js_api=_DesktopApi(),
         )
         window_holder["win"] = window

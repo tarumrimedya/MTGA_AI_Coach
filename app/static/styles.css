@@ -1969,6 +1969,38 @@ body {
 .chat-bubble-body {
   white-space: pre-wrap;
   word-break: break-word;
+  user-select: text;
+  -webkit-user-select: text;
+}
+
+.chat-bubble-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.chat-copy-msg-btn {
+  opacity: 0.72;
+  padding: 2px 7px;
+  font-size: 0.7rem;
+}
+
+.chat-bubble:hover .chat-copy-msg-btn,
+.chat-copy-msg-btn:focus-visible {
+  opacity: 1;
+}
+
+.qa-a,
+.qa-q,
+.verdict-card p,
+.takeaway-card p,
+.reason-detail,
+.moment-what,
+.moment-better {
+  user-select: text;
+  -webkit-user-select: text;
 }
 
 .chat-bubble-body code {
