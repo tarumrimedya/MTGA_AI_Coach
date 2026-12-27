@@ -25,6 +25,11 @@ const state = {
   dateFilterByFamily: {},
   activeCardNames: new Set(),
   turnSceneCache: new Map(),
+  activeReportJob: null,
+  _reportPollTimer: null,
+  _lastReportDoneSteps: -1,
+  _lastReportStatus: null,
+  _ecoMatchesOverride: null,
 };
 
 const $ = (id) => document.getElementById(id);
@@ -492,6 +497,10 @@ async function loadSummaryAndMatches() {
     : `${st.total} maç • ${st.wins}G / ${st.losses}M (%${st.winrate}) • Flood: ${st.floods} / Screw: ${st.screws}`;
   $("matchCount").textContent = `${state.matches.length} maç`;
   if (summary.quota) renderQuotaWidget(summary.quota);
+  if (summary.active_report_job) {
+    renderReportJob(summary.active_report_job, { fromSummary: true });
+    if (summary.active_report_job.status === "running") startReportPolling();
+  }
 
   state.mtgaStatus = summary.mtga_status || {};
   if (summary.syncing) {
@@ -881,7 +890,7 @@ async function selectDeckOverview(family, crossTarget, concreteDeck) {
     $("ovVersionsRow").classList.add("hidden");
   }
 
-  $("ovRunReportBtn").onclick = () => openDeckAdvisorModal(crossTarget, true, "report");
+  $("ovRunReportBtn").onclick = () => openDeckAdvisorModal(crossTarget, false, "report");
   $("ovOpenHubBtn").onclick = () => openDeckAdvisorModal(crossTarget, false, "compare");
 
   // Ozet + Kart Onerisi + Deste Ailesi Kutulari/Farklari + Kart Sozlugu paralel yukle
@@ -1815,7 +1824,7 @@ function renderCrossInsightInto(el, ins, selectedDeck = "", familyMatches = null
     </div>
   `;
   el.querySelector(".stale-run-report-btn")?.addEventListener("click", () => {
-    openDeckAdvisorModal(state.overviewCtx.crossTarget || "", true, "report");
+    openDeckAdvisorModal(state.overviewCtx.crossTarget || "", false, "report");
   });
   hydrateTurnScenes(el);
 }
@@ -2202,9 +2211,72 @@ function updatePipelineHint() {
   if (!matched.length) {
     el.textContent = "ℹ Bu deste için henüz maç kaydı yok — yalnızca deste listesi ve koleksiyon üzerinden kart önerisi üretilecek." + recLockNote;
   } else if (unanalyzed > 0) {
-    el.textContent = `ℹ Son ${matched.length} maçın ${unanalyzed} tanesi henüz incelenmedi. "Tam Raporu Çalıştır" önce bu ${unanalyzed} maçı tek tek analiz eder, ardından Koçluk Özeti${recLocked ? "ni" : " ve 3 Kademeli Kart Önerisini"} üretir.${recLockNote}`;
+    el.textContent = `ℹ Son ${matched.length} maçın ${unanalyzed} tanesi henüz incelenmedi. "Tam Raporu Çalıştır" arka planda önce bu ${unanalyzed} maçı tek tek analiz eder, ardından Koçluk Özeti${recLocked ? "ni" : " ve 3 Kademeli Kart Önerisini"} üretir.${recLockNote}`;
   } else {
     el.textContent = `✓ Son ${matched.length} maçın tamamı zaten analizli — doğrudan Koçluk Özeti${recLocked ? "" : " ve 3 Kademeli Kart Önerisi"} üretilecek.${recLockNote}`;
+  }
+  refreshReportEstimate();
+}
+
+let _estSeq = 0;
+async function refreshReportEstimate(ecoOverride = null) {
+  const box = $("reportEstimateBox");
+  if (!box) return;
+  const selVal = $("advisorDeckSelect")?.value || "";
+  if (!selVal) {
+    box.classList.add("hidden");
+    return;
+  }
+  if (typeof ecoOverride === "boolean") state._ecoMatchesOverride = ecoOverride;
+  const useEco = state._ecoMatchesOverride === true;
+  const { deck_name, deck_family } = parseAdvisorSelection(selVal);
+  const formatName = $("advisorFormatSelect")?.value || "Standard";
+  const limit = Number($("advisorLimitSelect")?.value || 10);
+  const seq = ++_estSeq;
+  try {
+    const est = await api("/api/reports/estimate", {
+      method: "POST",
+      body: JSON.stringify({
+        deck_name,
+        deck_family,
+        format_name: formatName,
+        limit,
+        eco_matches: useEco,
+      }),
+    });
+    if (seq !== _estSeq) return;
+    const isChecked =
+      state._ecoMatchesOverride !== null
+        ? state._ecoMatchesOverride
+        : Boolean(est.recommend_eco_matches);
+    const warnHtml = est.rpd_warning
+      ? `<div class="report-estimate-warn">⚡ ${escapeHtml(est.rpd_warning)}</div>`
+      : "";
+    const ecoToggleHtml =
+      est.recommend_eco_matches || state._ecoMatchesOverride !== null
+        ? `<label class="eco-toggle">
+             <input type="checkbox" id="reportEcoMatchesChk" ${isChecked ? "checked" : ""} />
+             Tekli maçları yüksek kotalı Flash-Lite ile tara (${escapeHtml(est.eco_estimated_text)} • günlük kotayı korur)
+           </label>`
+        : "";
+    const pacingNote =
+      est.unanalyzed_count > 1
+        ? `Free API hız koruması: maçlar arası ${est.rpm_gap_match} sn`
+        : "Arka planda çalışır — uygulamayı kullanmaya devam edebilirsin";
+    box.innerHTML = `
+      <div class="report-estimate-head">
+        <span><strong>⏱ Tahmini süre: ${escapeHtml(est.estimated_text)}</strong> • ${est.total_steps} adım</span>
+        <span class="badge badge-neutral">${escapeHtml(pacingNote)}</span>
+      </div>
+      ${warnHtml}
+      ${ecoToggleHtml}
+    `;
+    box.classList.remove("hidden");
+    box.querySelector("#reportEcoMatchesChk")?.addEventListener("change", (e) => {
+      refreshReportEstimate(e.currentTarget.checked);
+    });
+  } catch {
+    if (seq === _estSeq) box.classList.add("hidden");
   }
 }
 
@@ -2451,9 +2523,11 @@ async function openDeckAdvisorModal(preselectTarget = "", autoRun = false, mode 
   $("deckAdvisorModal").classList.remove("hidden");
   setAdvisorModalMode(mode);
   try {
+    state._ecoMatchesOverride = null;
     await loadInventory(false, preselectTarget);
     if (mode !== "compare") {
       updatePipelineHint();
+      if (state.activeReportJob) renderReportJob(state.activeReportJob, { fromSummary: true });
       if (autoRun) {
         $("runFullReportBtn").click();
       }
@@ -2503,132 +2577,200 @@ function updatePipelineBar(done, total, statusText) {
   if (statusText) $("pipelineStatusText").textContent = statusText;
 }
 
-$("stopFullReportBtn").addEventListener("click", () => {
-  if (_pipelineAbort) {
-    _pipelineAbort.abort();
-    _pipelineAbort = null;
+function stopReportPolling() {
+  if (state._reportPollTimer) {
+    clearTimeout(state._reportPollTimer);
+    state._reportPollTimer = null;
   }
+}
+
+function startReportPolling() {
+  stopReportPolling();
+  const tick = async () => {
+    try {
+      const res = await api("/api/reports/active");
+      const job = res.job || null;
+      if (job) {
+        renderReportJob(job, { fromSummary: false });
+        if (job.status === "running") {
+          state._reportPollTimer = setTimeout(tick, 1500);
+          return;
+        }
+      }
+    } catch {
+      state._reportPollTimer = setTimeout(tick, 3000);
+      return;
+    }
+    stopReportPolling();
+  };
+  state._reportPollTimer = setTimeout(tick, 1200);
+}
+
+function renderReportJob(job, opts = {}) {
+  const bar = $("reportTopBar");
+  if (!bar) return;
+  if (!job) {
+    bar.classList.add("hidden");
+    state.activeReportJob = null;
+    state._lastReportDoneSteps = -1;
+    state._lastReportStatus = null;
+    return;
+  }
+  const prevStatus = state._lastReportStatus;
+  const prevDone = state._lastReportDoneSteps;
+  state.activeReportJob = job;
+  state._lastReportStatus = job.status;
+  state._lastReportDoneSteps = job.done_steps ?? 0;
+
+  const isRunning = job.status === "running";
+  const isDone = job.status === "done";
+  const isErr = job.status === "error";
+  const isCancel = job.status === "cancelled";
+
+  bar.classList.remove("hidden", "is-done", "is-error", "is-cancelled");
+  if (isDone) bar.classList.add("is-done");
+  else if (isErr) bar.classList.add("is-error");
+  else if (isCancel) bar.classList.add("is-cancelled");
+
+  $("reportTopSpinner")?.classList.toggle("hidden", !isRunning);
+  if ($("reportTopTitle")) {
+    $("reportTopTitle").textContent = isRunning
+      ? `Arka planda rapor: ${job.deck_label || ""}`
+      : isDone
+      ? `Rapor hazır: ${job.deck_label || ""}`
+      : isErr
+      ? `Rapor hatası: ${job.deck_label || ""}`
+      : `Rapor durduruldu: ${job.deck_label || ""}`;
+  }
+  if ($("reportTopStepBadge")) {
+    $("reportTopStepBadge").textContent = `${job.done_steps ?? 0}/${job.total_steps ?? 0} (%${job.pct ?? 0})`;
+  }
+  if ($("reportTopMsg")) $("reportTopMsg").textContent = job.message || "";
+  if ($("reportTopEta")) {
+    $("reportTopEta").textContent = isRunning && job.eta_text ? `• Kalan ${job.eta_text}` : "";
+  }
+  if ($("reportTopFill")) $("reportTopFill").style.width = `${job.pct ?? 0}%`;
+  $("reportTopStopBtn")?.classList.toggle("hidden", !isRunning);
+  $("reportTopOpenDeckBtn")?.classList.toggle("hidden", !isDone || !job.deck_family);
+  $("reportTopDismissBtn")?.classList.toggle("hidden", isRunning);
+
+  // Modal aciksa loglari ve ilerlemeyi senkronize et
+  if ($("runFullReportBtn")) $("runFullReportBtn").disabled = isRunning;
+  $("stopFullReportBtn")?.classList.toggle("hidden", !isRunning);
+  const prog = $("pipelineProgress");
+  if (prog) {
+    prog.classList.remove("hidden");
+    $("pipelineSpinner")?.classList.toggle("hidden", !isRunning);
+    updatePipelineBar(job.done_steps ?? 0, job.total_steps ?? 1, job.message || "");
+    const logEl = $("pipelineLog");
+    if (logEl) {
+      logEl.innerHTML = "";
+      (job.logs || []).forEach((entry) => {
+        const div = document.createElement("div");
+        if (entry.level) div.className = entry.level;
+        div.textContent = entry.message || "";
+        logEl.appendChild(div);
+      });
+      logEl.scrollTop = logEl.scrollHeight;
+    }
+  }
+
+  // Adim tamamlandikca sol panel & kota rozetini canli tazele (sohbeti asla sifirlama)
+  if (!opts.fromSummary && isRunning && job.done_steps > prevDone && prevDone >= 0) {
+    loadSummaryAndMatches().catch(() => {});
+  }
+
+  // Tamamlanma gecisi
+  if (!opts.fromSummary && prevStatus === "running" && !isRunning) {
+    loadSummaryAndMatches().catch(() => {});
+    if (isDone) {
+      showToast(
+        job.rec_skipped_msg
+          ? `Koçluk özeti hazır (${job.rec_skipped_msg})`
+          : "Arka plandaki tam deste raporu hazır!",
+        job.rec_skipped_msg ? 5500 : 4000
+      );
+      if (state.selectedDeckFamily && state.selectedDeckFamily === job.deck_family) {
+        selectDeckOverview(job.deck_family, job.sel_val || state.overviewCtx.crossTarget, job.concrete_deck || state.overviewCtx.concreteDeck);
+      }
+    } else if (isErr) {
+      showToast(job.message || "Rapor hatası", 5500);
+    } else if (isCancel) {
+      showToast("Rapor durduruldu (biten analizler kaydedildi).", 4000);
+    }
+  }
+}
+
+async function cancelActiveReportJob() {
+  try {
+    const res = await api("/api/reports/cancel", { method: "POST" });
+    if (res.job) renderReportJob(res.job, { fromSummary: true });
+  } catch (err) {
+    showToast(`Durdurulamadı: ${err.message}`);
+  }
+}
+
+$("stopFullReportBtn").addEventListener("click", cancelActiveReportJob);
+$("reportTopStopBtn")?.addEventListener("click", cancelActiveReportJob);
+$("reportTopDetailBtn")?.addEventListener("click", () => {
+  const pre = state.activeReportJob?.sel_val || "";
+  openDeckAdvisorModal(pre, false, "report");
+});
+$("reportTopOpenDeckBtn")?.addEventListener("click", async () => {
+  const job = state.activeReportJob;
+  if (job?.deck_family) {
+    await selectDeckOverview(job.deck_family, job.sel_val || `family:${job.deck_family}`, job.concrete_deck || job.deck_family);
+  }
+  await api("/api/reports/dismiss", { method: "POST" }).catch(() => {});
+  renderReportJob(null);
+});
+$("reportTopDismissBtn")?.addEventListener("click", async () => {
+  await api("/api/reports/dismiss", { method: "POST" }).catch(() => {});
+  renderReportJob(null);
 });
 
 $("runFullReportBtn").addEventListener("click", async () => {
   if (!state.hasApiKey) {
     $("deckAdvisorModal").classList.add("hidden");
-    openSettingsModal();
+    openSettingsModal("guide");
     showToast("Önce Gemini API anahtarını gir.");
     return;
   }
   const selVal = $("advisorDeckSelect").value;
   if (!selVal) return;
-  const { deck_name, deck_family, cross_label, concrete_deck } = parseAdvisorSelection(selVal);
+  const { deck_name, deck_family, concrete_deck } = parseAdvisorSelection(selVal);
   const formatName = $("advisorFormatSelect").value;
   const limit = Number($("advisorLimitSelect").value || 10);
+  const ecoChk = $("reportEcoMatchesChk");
+  const ecoMatches = Boolean(ecoChk && ecoChk.checked);
 
-  _pipelineAbort = new AbortController();
   $("runFullReportBtn").disabled = true;
-  $("stopFullReportBtn").classList.remove("hidden");
-  $("pipelineProgress").classList.remove("hidden");
-  $("pipelineSpinner").classList.remove("hidden");
-  $("pipelineLog").innerHTML = "";
-  updatePipelineBar(0, 1, "Rapor akışı başlatılıyor...");
-  let recSkippedMsg = null;
-
   try {
-    const resp = await fetch("/api/decks/full-report/stream", {
+    const res = await api("/api/reports/start", {
       method: "POST",
-      headers: { "Content-Type": "application/json", "X-App-Token": getAppToken() },
-      body: JSON.stringify({ deck_name, deck_family, format_name: formatName, limit }),
-      signal: _pipelineAbort.signal,
+      body: JSON.stringify({
+        deck_name,
+        deck_family,
+        format_name: formatName,
+        limit,
+        eco_matches: ecoMatches,
+        sel_val: selVal,
+      }),
     });
-    if (!resp.ok || !resp.body) {
-      throw new Error(`HTTP ${resp.status}`);
-    }
-
-    const reader = resp.body.getReader();
-    const decoder = new TextDecoder("utf-8");
-    let buffer = "";
-
-    while (true) {
-      const { value, done } = await reader.read();
-      if (done) break;
-      buffer += decoder.decode(value, { stream: true });
-      const parts = buffer.split("\n\n");
-      buffer = parts.pop() || "";
-
-      for (const chunk of parts) {
-        const line = chunk.trim();
-        if (!line.startsWith("data:")) continue;
-        const ev = JSON.parse(line.slice(5).trim());
-
-        if (ev.type === "plan") {
-          if (!ev.should_run_deck_rec) {
-            recSkippedMsg = `kart önerisi ${ev.version_match_count}/${ev.min_matches} maç sınırına takıldı`;
-          }
-          const recTxt = ev.should_run_deck_rec
-            ? "Kart Önerisi"
-            : `Kart Önerisi kilitli (${ev.version_match_count}/${ev.min_matches} maç)`;
-          appendPipelineLog(
-            `Plan: ${ev.unanalyzed_count} yeni maç analizi + ${ev.total_matches ? "Koçluk Özeti + " : ""}${recTxt} (toplam ${ev.total_steps} adım)`
-          );
-          updatePipelineBar(0, ev.total_steps, "Adımlar çalıştırılıyor...");
-        } else if (ev.type === "progress") {
-          updatePipelineBar(ev.done, ev.total, ev.message);
-        } else if (ev.type === "match_done") {
-          updatePipelineBar(ev.done, ev.total, ev.message);
-          appendPipelineLog(ev.message, "log-ok");
-          loadSummaryAndMatches().catch(() => {});
-        } else if (ev.type === "warn") {
-          updatePipelineBar(ev.done, ev.total, ev.message);
-          appendPipelineLog(ev.message, "log-warn");
-        } else if (ev.type === "cross_done") {
-          updatePipelineBar(ev.done, ev.total, ev.message);
-          appendPipelineLog(ev.message, "log-ok");
-          if (ev.insight) renderCrossInsight(ev.insight, cross_label);
-        } else if (ev.type === "deck_done") {
-          updatePipelineBar(ev.done, ev.total, ev.message);
-          appendPipelineLog(ev.message, "log-ok");
-          if (ev.recommendation) renderDeckRecommendation(ev.recommendation, concrete_deck);
-        } else if (ev.type === "complete") {
-          updatePipelineBar(ev.total, ev.total, ev.message);
-          appendPipelineLog(ev.message, "log-ok");
-          $("pipelineSpinner").classList.add("hidden");
-          await loadSummaryAndMatches();
-          updatePipelineHint();
-          showToast(
-            recSkippedMsg
-              ? `Koçluk özeti hazır (${recSkippedMsg})`
-              : "Tam deste raporu ve kart önerisi hazır!",
-            recSkippedMsg ? 5500 : 3200
-          );
-          const targetFamily = deck_family || (state.matches.find((m) => m.deck_name === concrete_deck)?.deck_family) || concrete_deck;
-          setTimeout(() => {
-            $("pipelineProgress").classList.add("hidden");
-            $("deckAdvisorModal").classList.add("hidden");
-            if (targetFamily) {
-              selectDeckOverview(targetFamily, selVal, concrete_deck);
-            }
-          }, 900);
-        } else if (ev.type === "error") {
-          appendPipelineLog(ev.message, "log-err");
-          $("pipelineSpinner").classList.add("hidden");
-          showToast(ev.message, 5000);
-        }
-      }
+    if (res.job) {
+      state._lastReportDoneSteps = 0;
+      state._lastReportStatus = "running";
+      renderReportJob(res.job, { fromSummary: true });
+      startReportPolling();
+      $("deckAdvisorModal").classList.add("hidden");
+      showToast(
+        `Rapor arka planda başlatıldı (${res.job.eta_text || "hazırlanıyor"}) — uygulamayı kullanmaya devam edebilirsin.`,
+        4500
+      );
     }
   } catch (err) {
-    $("pipelineSpinner").classList.add("hidden");
-    if (err.name === "AbortError") {
-      appendPipelineLog("⏹ Kullanıcı tarafından durduruldu (biten analizler kaydedildi).", "log-warn");
-      $("pipelineStatusText").textContent = "Durduruldu";
-      await loadSummaryAndMatches();
-      updatePipelineHint();
-    } else {
-      appendPipelineLog(`Hata: ${err.message}`, "log-err");
-      showToast(`Rapor hatası: ${err.message}`, 5000);
-    }
-  } finally {
-    _pipelineAbort = null;
     $("runFullReportBtn").disabled = false;
-    $("stopFullReportBtn").classList.add("hidden");
+    showToast(`Rapor başlatılamadı: ${err.message}`, 5000);
   }
 });
 

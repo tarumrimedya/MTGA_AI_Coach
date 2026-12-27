@@ -14,7 +14,7 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Streamin
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from app import coach, db, deck_advisor, harness, images, paths, security, sync
+from app import coach, db, deck_advisor, harness, images, paths, report_jobs, security, sync
 from app.mtga import mtga_data as mdata
 
 STATIC_DIR = paths.STATIC_DIR
@@ -183,6 +183,8 @@ class FullReportPayload(BaseModel):
     format_name: str = "Standard"
     limit: int = 10
     force_deck_rec: bool = False
+    eco_matches: bool = False
+    sel_val: str | None = None
 
 
 class DeckChatPayload(BaseModel):
@@ -257,6 +259,7 @@ def get_summary():
         "syncing": _syncing,
         "mtga_status": _get_mtga_status(),
         "quota": coach.get_quota_status(),
+        "active_report_job": report_jobs.get_job_status(),
     }
 
 
@@ -687,6 +690,53 @@ async def compare_deck_endpoint(payload: DeckComparePayload):
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except Exception as exc:
         raise HTTPException(status_code=500, detail=f"Deste karsilastirma hatasi: {exc}") from exc
+
+
+@app.post("/api/reports/estimate")
+async def estimate_report(payload: FullReportPayload):
+    return await asyncio.to_thread(
+        report_jobs.estimate_report_plan,
+        payload.deck_name,
+        payload.deck_family,
+        payload.format_name,
+        payload.limit,
+        payload.force_deck_rec,
+        payload.eco_matches,
+    )
+
+
+@app.post("/api/reports/start")
+async def start_report(payload: FullReportPayload):
+    try:
+        job = await report_jobs.start_report_job(
+            deck_name=payload.deck_name,
+            deck_family=payload.deck_family,
+            format_name=payload.format_name,
+            limit=payload.limit,
+            force_deck_rec=payload.force_deck_rec,
+            eco_matches=payload.eco_matches,
+            sel_val=payload.sel_val,
+        )
+        return {"job": job}
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except RuntimeError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+
+@app.get("/api/reports/active")
+def get_active_report():
+    return {"job": report_jobs.get_job_status()}
+
+
+@app.post("/api/reports/cancel")
+def cancel_active_report():
+    return {"job": report_jobs.cancel_report_job()}
+
+
+@app.post("/api/reports/dismiss")
+def dismiss_active_report():
+    return {"ok": report_jobs.dismiss_report_job()}
 
 
 @app.post("/api/decks/full-report/stream")

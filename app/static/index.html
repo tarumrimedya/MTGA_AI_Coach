@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>MTG Arena AI Coach</title>
-  <link rel="stylesheet" href="/static/styles.css?v=23" />
+  <link rel="stylesheet" href="/static/styles.css?v=24" />
 </head>
 <body>
   <header class="topbar">
@@ -26,6 +26,25 @@
       <button id="settingsBtn" class="btn btn-secondary">⚙ Ayarlar</button>
     </div>
   </header>
+
+  <div id="reportTopBar" class="report-top-bar hidden" role="status" aria-live="polite">
+    <div class="report-top-inner">
+      <div class="report-top-left">
+        <div id="reportTopSpinner" class="spinner" style="width:14px;height:14px;border-width:2px"></div>
+        <span id="reportTopTitle" class="report-top-title">Arka planda rapor</span>
+        <span id="reportTopStepBadge" class="badge badge-gold">0/0</span>
+        <span id="reportTopMsg" class="report-top-msg">Hazırlanıyor...</span>
+        <span id="reportTopEta" class="report-top-eta"></span>
+      </div>
+      <div class="report-top-actions">
+        <button type="button" id="reportTopDetailBtn" class="btn btn-secondary btn-xs">📋 Detay</button>
+        <button type="button" id="reportTopOpenDeckBtn" class="btn btn-gold btn-xs hidden">📂 Özeti Aç</button>
+        <button type="button" id="reportTopStopBtn" class="btn btn-secondary btn-xs">■ Durdur</button>
+        <button type="button" id="reportTopDismissBtn" class="icon-btn hidden" title="Kapat">✕</button>
+      </div>
+    </div>
+    <div class="report-top-track"><div id="reportTopFill" class="report-top-fill" style="width:0%"></div></div>
+  </div>
 
   <div id="toast" class="toast hidden"></div>
 
@@ -283,6 +302,7 @@
           </div>
 
           <div id="pipelineHint" class="muted" style="font-size:0.82rem"></div>
+          <div id="reportEstimateBox" class="report-estimate-box hidden"></div>
 
           <!-- Canlı SSE İlerleme Paneli -->
           <div id="pipelineProgress" class="pipeline-box hidden">
@@ -466,6 +486,6 @@
     <img id="cardHoverImg" alt="Kart önizleme" />
   </div>
 
-  <script src="/static/app.js?v=24"></script>
+  <script src="/static/app.js?v=25"></script>
 </body>
 </html>
