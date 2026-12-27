@@ -1,0 +1,520 @@
+"""Gemini API tabanli MTG Arena kocluk motoru (Interactions API)."""
+import concurrent.futures
+import json
+import os
+import re
+import time
+from typing import Any
+
+from google import genai
+from google.genai import types
+
+from app import db, security
+
+DEFAULT_MODEL = "gemini-4-hydrogen"
+DEFAULT_MATCH_MODEL = "gemini-3.5-flash-lite"
+DEFAULT_STRATEGY_MODEL = "gemini-4-hydrogen"
+AVAILABLE_MODELS = [
+    {"id": "gemini-3.5-flash-lite", "label": "Gemini 3.5 Flash-Lite (En Hızlı & Ekonomik)"},
+    {"id": "gemini-4-hydrogen", "label": "Gemini 4 Hydrogen (Dengeli & Kural Doğruluğu Yüksek)"},
+    {"id": "gemini-4-argon", "label": "Gemini 4 Argon (Derin Strateji & Deste Kurma)"},
+    {"id": "gemini-4-neon", "label": "Gemini 4 Neon (En Yüksek Zeka + Hız)"},
+]
+
+SYSTEM_INSTRUCTION = (
+    "Sen uzman bir Magic: The Gathering (MTG Arena) kocu ve analistisin. "
+    "Gorevin, kullanicinin gercek Player.log verisinden cikarilmis mac kaydini inceleyip "
+    "somut, durust, net ve uygulanabilir Turkce geri bildirim vermektir.\n"
+    "Kurallar:\n"
+    "1. Sadece verilen mac verisine ve kart metinlerine dayan. Rakibin gizli kartlarini asla tahmin etme.\n"
+    "2. Kart yeteneklerini (Warp, Blight, Instant zamanlamasi, mana degeri 0 olan creature land'ler vb.) "
+    "asagida verilen 'Kart Referansi' bolumundeki gercek metinlere gore degerlendir.\n"
+    "3. Sans faktorunu (mana flood / mana screw / rakip topdeck) oyuncunun kontrolundeki karar hatalarindan net ayir.\n"
+    "4. Kisa, vurucu ve somut yaz; tur numaralarini ve kart adlarini acikca belirt.\n"
+    "5. Pes edilen (Concede) oyunlarda son canlar pozitif kalabilir; bunu normal hasar gibi yorumlama.\n"
+    "6. MTG Blok & Tapped Kurali (KRITIK): Bir yaratik kendi turunda saldirdiysa ve uzerinde acikca Vigilance "
+    "yoksa (kendi kart metninde veya uzerindeki Aura/efektlerde), rakibin hemen sonraki turunda YATIK (tapped) "
+    "durumdadir ve ASLA blok yapamaz. Bir yaratikla blok onermeden once bir onceki tur saldirip saldirmadigini "
+    "mutlaka kontrol et. Ayrica yalnizca Flying veya Reach sahibi yaratiklar ucan yaratiklari bloklayabilir; "
+    "'can't block' ozelligi olan yaratiklar blok yapamaz.\n"
+    "7. Coklu mac ozetlerinde maclara keyfi 'Mac 1, Mac 2' gibi numaralar yerine baslikta verilen tarih/saat "
+    "veya '#ID' etiketiyle (or. '08.12 22:17 (#2)') atifta bulun."
+)
+
+MATCH_ANALYSIS_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "verdict": {
+            "type": "string",
+            "description": "Macin neden kazanildigini veya kaybedildigini ozetleyen 1-2 cumlelik net hüküm.",
+        },
+        "main_reasons": {
+            "type": "array",
+            "description": "En onemli 2 ila 4 sebep (sans/mana ve oynanis dengeli sekilde).",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "title": {"type": "string"},
+                    "detail": {"type": "string"},
+                    "impact": {"type": "string", "enum": ["yuksek", "orta", "dusuk"]},
+                },
+                "required": ["title", "detail", "impact"],
+            },
+        },
+        "critical_moments": {
+            "type": "array",
+            "description": "Oyuncunun farkli karar verebilecegi en kritik 1 ila 3 tur/an.",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "turn": {"type": "integer"},
+                    "what_happened": {"type": "string"},
+                    "better_play": {"type": "string"},
+                },
+                "required": ["turn", "what_happened", "better_play"],
+            },
+        },
+        "single_takeaway": {
+            "type": "string",
+            "description": "Bir sonraki maca tasinacak tek, net ve akilda kalici aliskanlik onerisi.",
+        },
+        "deck_note": {
+            "type": "string",
+            "description": "Bu maca dayanarak deste egrisi, toprak sayisi veya eksik cevaplar hakkinda kisa bir gozlem.",
+        },
+    },
+    "required": ["verdict", "main_reasons", "critical_moments", "single_takeaway", "deck_note"],
+}
+
+CROSS_INSIGHT_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "one_recommendation": {
+            "type": "string",
+            "description": "Incelenen tum maclari birlestiren TEK, net ve en yuksek etkili kocluk onerisi.",
+        },
+        "why_it_matters": {
+            "type": "string",
+            "description": "Bu tek onerinin incelenen maclarda somut olarak nasil fark yaratacagi (2-3 cumle).",
+        },
+        "recurring_patterns": {
+            "type": "array",
+            "description": "Birden fazla macta tekrarlayan 2-3 kalip (karar veya mana/deste).",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "pattern": {"type": "string"},
+                    "evidence": {"type": "string"},
+                },
+                "required": ["pattern", "evidence"],
+            },
+        },
+        "deck_signal": {
+            "type": "string",
+            "description": "Bu maclardan cikan deste/kart degisikligi sinyali (2-3 cumle).",
+        },
+    },
+    "required": ["one_recommendation", "why_it_matters", "recurring_patterns", "deck_signal"],
+}
+
+
+def get_api_key() -> str | None:
+    raw = db.get_setting("gemini_api_key")
+    if raw:
+        plain, needs_migration = security.unprotect_secret(raw)
+        if plain:
+            if needs_migration:
+                try:
+                    db.set_setting("gemini_api_key", security.protect_secret(plain))
+                except Exception:
+                    pass
+            return plain
+    env_key = (os.environ.get("GEMINI_API_KEY") or "").strip()
+    return env_key or None
+
+
+def get_model() -> str:
+    return (db.get_setting("gemini_model") or os.environ.get("GEMINI_MODEL") or DEFAULT_MODEL).strip()
+
+
+def get_match_model() -> str:
+    return (
+        db.get_setting("gemini_match_model")
+        or os.environ.get("GEMINI_MATCH_MODEL")
+        or DEFAULT_MATCH_MODEL
+    ).strip()
+
+
+def get_strategy_model() -> str:
+    return (
+        db.get_setting("gemini_strategy_model")
+        or db.get_setting("gemini_model")
+        or os.environ.get("GEMINI_STRATEGY_MODEL")
+        or DEFAULT_STRATEGY_MODEL
+    ).strip()
+
+
+def _make_client() -> genai.Client:
+    api_key = get_api_key()
+    if not api_key:
+        raise ValueError(
+            "Gemini API anahtari ayarlanmamis. Sag ustteki Ayarlar menusunden veya .env dosyasindan GEMINI_API_KEY gir."
+        )
+    return genai.Client(
+        api_key=api_key,
+        http_options=types.HttpOptions(
+            retry_options=types.HttpRetryOptions(attempts=1)
+        ),
+    )
+
+
+def _generation_config(model: str) -> dict[str, Any]:
+    """Gemini 4 modellerinde gereksiz uzun dusunme suresini kismak icin thinking_level='low' kullanir."""
+    if model.startswith("gemini-4-"):
+        return {"thinking_level": "low"}
+    return {}
+
+
+def _format_match_prompt(match: dict) -> str:
+    stats = match.get("stats") or {}
+    lines = [
+        "=== MAC OZETI ===",
+        f"Tarih: {match.get('start_time')} | Format: {match.get('format')} | Sure: {match.get('seconds')} sn",
+        f"Kazanan: {match.get('winner')} ({match.get('end_reason')}) | Baslayan: {match.get('starting_player')} | Toplam Tur: {match.get('turns')}",
+        f"Son Canlar: SEN={match.get('final_life_me')} / RAKIP={match.get('final_life_opp')}",
+        f"Deste: {match.get('deck_name') or 'Bilinmiyor'}",
+        f"Mana Istatistigi: Acilis topragi={stats.get('opening_lands')}, Cekilen toprak={stats.get('drawn_lands')}/{stats.get('total_draws')}, Oynanan toprak={stats.get('lands_played')}, Durum={stats.get('mana_status')} ({stats.get('mana_note')})",
+        f"Acilis Eli: {', '.join(match.get('opening_hand') or [])}",
+    ]
+
+    if match.get("state_gaps") or match.get("lost_annotations"):
+        lines.append(
+            f"Log Uyarisi: state_gaps={match.get('state_gaps')}, lost_annotations={match.get('lost_annotations')}"
+        )
+
+    deck_list = match.get("deck_list") or []
+    if deck_list:
+        lines.append("\n=== KULLANILAN DESTE ===")
+        lines.append(", ".join(f"{c['qty']}x {c['name']}" for c in deck_list))
+
+    revealed = match.get("revealed_opp_hands") or []
+    if revealed:
+        lines.append("\n=== GORULEN RAKIP ELLERI (Bat / Duress vb.) ===")
+        for r in revealed:
+            lines.append(f"Tur {r['turn']}: {', '.join(r['cards'])}")
+
+    # Sadece macta gercekten gorulen/oynanan kartlarin metinlerini ekle
+    seen_in_play: set[str] = set(match.get("opening_hand") or [])
+    for e in match.get("events") or []:
+        if e.get("card"):
+            seen_in_play.add(e["card"])
+    for r in revealed:
+        seen_in_play.update(r.get("cards") or [])
+
+    card_texts = match.get("card_texts") or {}
+    ref_lines = []
+    for cname in sorted(seen_in_play):
+        info = card_texts.get(cname)
+        if not info:
+            continue
+        ctype = info.get("type") or ""
+        abilities = " | ".join(a.replace("\n", " ") for a in (info.get("abilities") or []))
+        if "Basic Land" in ctype:
+            continue
+        pt = f" ({info['power']}/{info['toughness']})" if info.get("power") or info.get("toughness") else ""
+        ref_lines.append(f"- {cname} [{info.get('manaCost', '')}] {ctype}{pt}: {abilities}")
+
+    if ref_lines:
+        lines.append("\n=== KART REFERANSI (Yerel MTGA Veritabani) ===")
+        lines.extend(ref_lines)
+
+    lines.append("\n=== TUR TUR MAC AKISI ===")
+    hands = match.get("hands_by_turn") or {}
+    cur_turn = None
+    prev_line: str | None = None
+    repeat_count = 1
+    turn_abilities: dict[str, int] = {}
+    turn_counters: dict[str, int] = {}
+    turn_last_life: dict[str, str] = {}
+
+    def _flush_prev():
+        nonlocal prev_line, repeat_count
+        if prev_line is not None:
+            lines.append(prev_line + (f" (x{repeat_count})" if repeat_count > 1 else ""))
+        prev_line = None
+        repeat_count = 1
+
+    def _flush_turn_footer(t_num):
+        _flush_prev()
+        if turn_abilities:
+            ab_str = ", ".join(f"{k} x{v}" if v > 1 else k for k, v in list(turn_abilities.items())[:8])
+            lines.append(f"  [Yetenekler]: {ab_str}")
+            turn_abilities.clear()
+        if turn_counters:
+            ct_str = ", ".join(f"{k} (x{v})" if v > 1 else k for k, v in list(turn_counters.items())[:8])
+            lines.append(f"  [Sayaclar]: {ct_str}")
+            turn_counters.clear()
+        if turn_last_life:
+            lines.append("  [Tur Sonu Can]: " + " | ".join(turn_last_life.values()))
+            turn_last_life.clear()
+        if t_num is not None and str(t_num) in hands:
+            lines.append(f"  [Tur {t_num} Sonu El]: {', '.join(hands[str(t_num)])}")
+
+    for ev in match.get("events") or []:
+        kind = ev.get("kind")
+        if kind in ("Resolve", "Mana"):
+            continue
+        if kind == "Draw" and ev.get("player") == "RAKIP" and ev.get("phase") == "Cekme":
+            continue
+        t = ev.get("turn")
+        if t != cur_turn:
+            if cur_turn is not None:
+                _flush_turn_footer(cur_turn)
+            cur_turn = t
+            lines.append(f"\n--- TUR {t} ({ev.get('activePlayer')}) ---")
+
+        # Hedefsiz tetiklenen yetenekleri ve sayaclari tur bazinda ozetle (prompt sismez)
+        if kind == "Ability" and not ev.get("targets"):
+            card = ev.get("card") or (ev.get("text") or "").split(" -> ", 1)[0]
+            key = f"{ev.get('player', '')} {card}".strip()
+            turn_abilities[key] = turn_abilities.get(key, 0) + 1
+            continue
+        if kind == "Counter":
+            key = (ev.get("text") or "").split("  (", 1)[0].strip()
+            turn_counters[key] = turn_counters.get(key, 0) + 1
+            continue
+        if kind == "Life":
+            p = ev.get("player") or "?"
+            txt_l = (ev.get("text") or "").split("  (", 1)[0].strip()
+            turn_last_life[p] = txt_l
+            continue
+
+        text = ev.get("text") or ""
+        if kind == "Ability" and " -> " in text:
+            text = text.split(" -> ", 1)[0]
+        targets = f" | HEDEF: {', '.join(ev['targets'])}" if ev.get("targets") else ""
+        mana_list = ev.get("manaPaid") or []
+        mana = (
+            " | MANA: " + ", ".join(f"{{{m['color']}}} {m['source']}" for m in mana_list)
+            if mana_list and kind != "Mana"
+            else ""
+        )
+        cur_line = f"  [{ev.get('phase')}] {text}{targets}{mana}"
+        if cur_line == prev_line:
+            repeat_count += 1
+        else:
+            _flush_prev()
+            prev_line = cur_line
+
+    if cur_turn is not None:
+        _flush_turn_footer(cur_turn)
+
+    return "\n".join(lines)
+
+
+FALLBACK_MODEL = "gemini-3.5-flash-lite"
+_UNHEALTHY_UNTIL: dict[str, float] = {}
+_EXECUTOR = concurrent.futures.ThreadPoolExecutor(max_workers=4)
+
+
+def _call_interaction(client: genai.Client, **kwargs):
+    """Interactions API cagrisini sert zaman asimi + 503/timeout durumunda otomatik yedek model gecisiyle calistirir.
+
+    Donus: (interaction, actual_model)
+    """
+    primary_model = kwargs.get("model") or DEFAULT_MODEL
+    now = time.monotonic()
+
+    candidates: list[str] = []
+    # Birincil model son 10 dakikada 503/timeout verdiyse zaman kaybetmeden yedek modele gec
+    if primary_model == FALLBACK_MODEL or _UNHEALTHY_UNTIL.get(primary_model, 0.0) <= now:
+        candidates.append(primary_model)
+    if FALLBACK_MODEL not in candidates:
+        candidates.append(FALLBACK_MODEL)
+
+    last_exc: Exception | None = None
+    for idx, mdl in enumerate(candidates):
+        has_fallback = idx + 1 < len(candidates)
+        hard_timeout = 20.0 if has_fallback else 45.0
+        call_kwargs = dict(kwargs)
+        call_kwargs["model"] = mdl
+        call_kwargs["timeout"] = hard_timeout
+        gen_cfg = _generation_config(mdl)
+        if gen_cfg:
+            call_kwargs["generation_config"] = gen_cfg
+        else:
+            call_kwargs.pop("generation_config", None)
+
+        fut = _EXECUTOR.submit(client.interactions.create, **call_kwargs)
+        try:
+            res = fut.result(timeout=hard_timeout + 2.0)
+            _UNHEALTHY_UNTIL.pop(mdl, None)
+            return res, mdl
+        except concurrent.futures.TimeoutError as exc:
+            last_exc = exc
+            if has_fallback:
+                _UNHEALTHY_UNTIL[mdl] = time.monotonic() + 600.0
+                continue
+            raise RuntimeError(
+                f"Gemini API ({mdl}) {int(hard_timeout)} sn icinde yanit vermedi. Biraz sonra tekrar dene."
+            ) from exc
+        except Exception as exc:
+            last_exc = exc
+            msg = security.scrub_secrets(str(exc))
+            low = msg.lower()
+            is_503 = "503" in msg or "Service Unavailable" in msg or "overloaded" in low
+            is_timeout = "timed out" in low or "timeout" in type(exc).__name__.lower()
+            is_429 = "429" in msg or "RESOURCE_EXHAUSTED" in msg or "rate limit" in low or "quota" in low
+            if (is_503 or is_timeout or is_429) and has_fallback:
+                cooldown = 1800.0 if (is_429 and "per day" in low) else 600.0
+                _UNHEALTHY_UNTIL[mdl] = time.monotonic() + cooldown
+                continue
+            if is_503:
+                raise RuntimeError(
+                    "Google Gemini API şu an geçici olarak yoğun (503 Service Unavailable). "
+                    "Biraz bekleyip tekrar dene veya Ayarlar'dan farklı bir model seç."
+                ) from exc
+            if is_429:
+                raise RuntimeError(
+                    "Gemini API hız/kota sınırına ulaşıldı (429). Kısa bir süre bekleyip tekrar dene."
+                ) from exc
+            raise
+    raise RuntimeError(security.scrub_secrets(str(last_exc)))
+
+
+def _parse_json_output(raw: str) -> dict:
+    """Model ciktisindan (opsiyonel ```json``` bloklarini temizleyerek) JSON nesnesini cikarir."""
+    txt = (raw or "").strip()
+    txt = re.sub(r"^```(?:json)?\s*|\s*```$", "", txt, flags=re.IGNORECASE).strip()
+    try:
+        return json.loads(txt)
+    except json.JSONDecodeError:
+        start = txt.find("{")
+        end = txt.rfind("}")
+        if start != -1 and end > start:
+            return json.loads(txt[start : end + 1])
+        raise
+
+
+def _call_json_interaction(
+    client: genai.Client,
+    *,
+    model: str,
+    system_instruction: str,
+    user_input: str,
+    schema: dict[str, Any],
+) -> tuple[dict, str | None, str]:
+    """Schema-constrained response_format yerine prompt tabanli JSON kullanir (503 hatalarini onler)."""
+    schema_str = json.dumps(schema, ensure_ascii=False)
+    interaction, actual_model = _call_interaction(
+        client,
+        model=model,
+        system_instruction=(
+            system_instruction
+            + "\nCIKTI FORMATI: YALNIZCA asagidaki JSON semasina tam uyan, gecerli tek bir JSON nesnesi dondur. "
+            "Markdown kod blogu (```) veya ekstra aciklama yazma."
+        ),
+        input=f"{user_input}\n\n=== BEKLENEN JSON SEMASI ===\n{schema_str}",
+    )
+    parsed = _parse_json_output(interaction.output_text or "")
+    return parsed, getattr(interaction, "id", None), actual_model
+
+
+def analyze_match(match: dict, model_override: str | None = None) -> dict:
+    client = _make_client()
+    model = model_override or get_match_model()
+    prompt = _format_match_prompt(match)
+
+    parsed, interaction_id, actual_model = _call_json_interaction(
+        client,
+        model=model,
+        system_instruction=SYSTEM_INSTRUCTION,
+        user_input=f"Asagidaki MTG Arena macini ayrintili incele ve kocluk raporu uret:\n\n{prompt}",
+        schema=MATCH_ANALYSIS_SCHEMA,
+    )
+    return db.save_analysis(match["id"], actual_model, interaction_id, parsed)
+
+
+def ask_match_question(match: dict, question: str, model_override: str | None = None) -> dict:
+    client = _make_client()
+    model = model_override or get_match_model()
+    analysis = match.get("analysis") or {}
+    prev_id = analysis.get("interaction_id")
+
+    kwargs: dict[str, Any] = {
+        "model": model,
+        "system_instruction": SYSTEM_INSTRUCTION,
+    }
+    qa_guard = (
+        "ONEMLI: Bu tekli mac soru-cevap akisinda koleksiyon/format yasalligini araclarla dogrulamiyorsun. "
+        "Ezberden rotasyon disi veya sahip olunmayan kart onerme! Kullanici kart degisikligi veya oneri guncelleme "
+        "isterse yalnizca gereken stratejik rolu (or. 'ucuz anlik removal', 'erken oyun tehdidi') ozetle ve "
+        "alttaki 'Kart Onerisini Yazismaya Gore Guncelle' butonunu kullanarak koleksiyon ve format yasalligina gore "
+        "guncel kart onerisi uretebilecegini kisaca belirt."
+    )
+    if prev_id:
+        kwargs["previous_interaction_id"] = prev_id
+        kwargs["input"] = f"Bu mac hakkinda takip sorusu (kisa ve somut Turkce yanitla; {qa_guard}): {question}"
+    else:
+        prompt = _format_match_prompt(match)
+        kwargs["input"] = (
+            f"Asagidaki mac verisine dayanarak kullanicinin sorusunu kisa ve somut Turkce yanitla.\n"
+            f"{qa_guard}\n\n"
+            f"{prompt}\n\nSORU: {question}"
+        )
+
+    interaction, actual_model = _call_interaction(client, **kwargs)
+    answer = (interaction.output_text or "").strip()
+    return db.save_qa(match["id"], question, answer, actual_model, getattr(interaction, "id", None))
+
+
+def synthesize_matches(
+    matches: list[dict], model_override: str | None = None, deck_name: str | None = None
+) -> dict:
+    if not matches:
+        raise ValueError("Ozetlemek icin en az bir mac gerekli.")
+
+    client = _make_client()
+    model = model_override or get_strategy_model()
+
+    blocks = []
+    for m in matches:
+        st = m.get("stats") or {}
+        raw_time = (m.get("start_time") or "").replace("T", " ")[:16]
+        label = f"{raw_time} (#{m['id']})" if raw_time else f"#{m['id']}"
+        block = [
+            f"### {label}",
+            f"Deste: {m.get('deck_name') or '-'} | Sonuc: {m.get('winner')} ({m.get('end_reason')}) | Tur: {m.get('turns')} | Can: SEN {m.get('final_life_me')} / RAKIP {m.get('final_life_opp')}",
+            f"Mana: {st.get('mana_status')} ({st.get('mana_note')})",
+        ]
+        if m.get("analysis"):
+            a = m["analysis"]
+            block.append(f"Onceki Analiz Hukum: {a.get('verdict')}")
+            block.append(f"Onceki Tek Oneri: {a.get('single_takeaway')}")
+            block.append(f"Deste Notu: {a.get('deck_note')}")
+            for cm in a.get("critical_moments") or []:
+                block.append(f"  - Tur {cm.get('turn')}: {cm.get('what_happened')} -> {cm.get('better_play')}")
+        else:
+            block.append(_format_match_prompt(m)[:4000])
+        blocks.append("\n".join(block))
+
+    deck_ctx = (
+        f"Bu maclarin tamami '{deck_name}' destesiyle oynandi. Hem oynanis aliskanliklarini hem de bu desteye ozel kart/egri sinyallerini degerlendir.\n\n"
+        if deck_name
+        else ""
+    )
+    prompt = (
+        f"{deck_ctx}"
+        "Asagidaki son MTG Arena maclarini birlikte degerlendir ve oyuncunun en hizli gelismesi icin "
+        "hepsini birlestiren TEK bir ana kocluk onerisi ile tekrarlayan kaliplari cikar:\n\n"
+        + "\n\n".join(blocks)
+    )
+
+    parsed, _, actual_model = _call_json_interaction(
+        client,
+        model=model,
+        system_instruction=SYSTEM_INSTRUCTION,
+        user_input=prompt,
+        schema=CROSS_INSIGHT_SCHEMA,
+    )
+    return db.save_cross_insight([m["id"] for m in matches], actual_model, parsed, deck_name=deck_name)

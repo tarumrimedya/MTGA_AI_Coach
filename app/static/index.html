@@ -1,0 +1,464 @@
+<!DOCTYPE html>
+<html lang="tr">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>MTG Arena AI Koç</title>
+  <link rel="stylesheet" href="/static/styles.css?v=20" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-logo">✦</div>
+      <div>
+        <h1>MTG Arena AI Koç</h1>
+        <span id="summaryPill" class="summary-pill">Yükleniyor...</span>
+      </div>
+    </div>
+    <div class="topbar-actions">
+      <button id="settingsBtn" class="btn btn-secondary">⚙ Ayarlar</button>
+    </div>
+  </header>
+
+  <div id="toast" class="toast hidden"></div>
+
+  <div class="layout">
+    <aside class="sidebar">
+      <div class="sidebar-header">
+        <div>
+          <h2>Destelerim</h2>
+          <span id="matchCount" class="muted">0 maç</span>
+        </div>
+        <button id="syncBtn" class="btn btn-secondary btn-xs" title="Player.log dosyasını yeniden tara">↻ Logları Tara</button>
+      </div>
+      <div id="matchList" class="match-list">
+        <div class="empty-state">Maçlar yükleniyor...</div>
+      </div>
+    </aside>
+
+    <main class="main-panel">
+      <div id="detailedLogsBanner" class="warn-banner hidden" style="margin-bottom:14px;display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap">
+        <span>⚠ <strong>MTG Arena Detailed Logs kapalı görünüyor.</strong> Yeni maçların kaydedilmesi için <strong>Options → Account → Detailed Logs (Plugin Support)</strong> seçeneğini açıp oyunu yeniden başlat.</span>
+        <button type="button" id="bannerOpenSetupBtn" class="btn btn-gold btn-xs">🧭 Kurulum Rehberi</button>
+      </div>
+      <div id="emptyDetail" class="empty-hero">
+        <div class="hero-icon">⚔</div>
+        <h2>Bir maç veya deste seç</h2>
+        <p>Soldaki listeden bir desteye tıklayarak deste özet sayfasını, bir maça tıklayarak tur tur analizi görebilirsin.</p>
+        <button type="button" id="emptyCompareBtn" class="btn btn-secondary btn-xs" style="margin-top:10px">⚖ Meta Deste Karşılaştır</button>
+      </div>
+
+      <!-- Deste Özet Sayfası (ana panelde doğrudan açılır) -->
+      <div id="deckOverview" class="match-detail hidden">
+        <section class="match-header-card">
+          <div class="match-header-top">
+            <div class="match-title-row">
+              <span class="badge badge-gold">DESTE ÖZETİ</span>
+              <h2 id="ovDeckName">-</h2>
+              <span id="ovWinrateBadge" class="badge badge-neutral"></span>
+            </div>
+            <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
+              <select id="ovFormatSelect" class="ov-format-select" aria-label="Deste formatı">
+                <option value="Standard" selected>Standard</option>
+                <option value="Alchemy">Alchemy</option>
+                <option value="Explorer">Explorer</option>
+                <option value="Historic">Historic</option>
+                <option value="Timeless">Timeless</option>
+              </select>
+              <button id="ovRunReportBtn" class="btn btn-gold">✦ Tam Raporu Çalıştır</button>
+              <button id="ovOpenHubBtn" class="btn btn-secondary">⚖ Meta Karşılaştır</button>
+            </div>
+          </div>
+
+          <div class="stats-grid" id="ovStatsGrid"></div>
+          <div id="ovVersionsRow" class="opening-hand-row hidden">
+            <span class="label">Sürümler (A/B):</span>
+            <div id="ovVersionsChips" class="chip-row"></div>
+          </div>
+        </section>
+
+        <nav class="tabs" id="ovTabs">
+          <button class="tab active" data-ovtab="summary">✦ Koçluk Özeti</button>
+          <button class="tab" data-ovtab="recs">🃏 Kart Önerisi</button>
+          <button class="tab" data-ovtab="cards">📜 Deste Listesi</button>
+        </nav>
+
+        <section id="ov-tab-summary" class="ov-tab-content active">
+          <div id="ovTrendCard" class="panel-card trend-card hidden"></div>
+          <div id="ovSummaryContent" class="cross-content"></div>
+
+          <div id="ovChatCoaching" class="deck-chat-card" data-chat-scope="coaching">
+            <div class="chat-head">
+              <div class="chat-title-row">
+                <h4>💬 Koçluk Sohbeti</h4>
+                <span id="chatCoachingVersionBadge" class="badge badge-neutral">-</span>
+              </div>
+              <button type="button" class="btn btn-secondary btn-xs" data-chat-clear="coaching">Yeni Sohbet</button>
+            </div>
+            <div class="chat-chips">
+              <button type="button" class="chat-chip" data-chat-scope="coaching" data-chat-prompt="Son 3 mağlubiyetimin ortak hatası ne?">Son 3 mağlubiyetimin ortak hatası ne?</button>
+              <button type="button" class="chat-chip" data-chat-scope="coaching" data-chat-prompt="Mana screw/flood yaşadığım maçlarda sorun neydi?">Mana screw/flood maçlarında sorun neydi?</button>
+              <button type="button" class="chat-chip" data-chat-scope="coaching" data-chat-prompt="En kritik karar hatamı tur tur incele.">En kritik karar hatamı tur tur incele</button>
+            </div>
+            <div id="chatCoachingMessages" class="chat-messages"></div>
+            <div id="chatCoachingLive" class="chat-live-tools hidden"></div>
+            <form id="chatCoachingForm" class="chat-form">
+              <input id="chatCoachingInput" type="text" placeholder="Bu destenin maçları ve oyun hataları hakkında sor..." autocomplete="off" />
+              <button type="submit" id="chatCoachingSendBtn" class="btn btn-primary">Gönder</button>
+              <button type="button" id="chatCoachingStopBtn" class="btn btn-secondary hidden">■ Durdur</button>
+            </form>
+          </div>
+        </section>
+
+        <section id="ov-tab-recs" class="ov-tab-content">
+          <div id="ovRecsContent" class="advisor-result"></div>
+
+          <div id="ovChatDeckbuilder" class="deck-chat-card" data-chat-scope="deckbuilder">
+            <div class="chat-head">
+              <div class="chat-title-row">
+                <h4>💬 Deste Kurma Sohbeti</h4>
+                <span id="chatDeckbuilderVersionBadge" class="badge badge-gold">-</span>
+              </div>
+              <div style="display:flex;gap:6px;flex-wrap:wrap">
+                <button type="button" id="chatRegenRecsBtn" class="btn btn-gold btn-xs" title="Sohbetteki tercihlerinle üstteki 3 kademeli kart önerisini yeniden üret">↻ Önerileri Sohbete Göre Güncelle</button>
+                <button type="button" class="btn btn-secondary btn-xs" data-chat-clear="deckbuilder">Yeni Sohbet</button>
+              </div>
+            </div>
+            <div class="chat-chips">
+              <button type="button" class="chat-chip" data-chat-scope="deckbuilder" data-chat-prompt="0 Wildcard ile en zayıf 2 kartı neyle değiştirmeliyim?">0 WC ile en zayıf 2 kartı değiştir</button>
+              <button type="button" class="chat-chip" data-chat-scope="deckbuilder" data-chat-prompt="Standard'da koleksiyonumda olan ucuz removal öner.">Koleksiyonda olan ucuz removal öner</button>
+              <button type="button" class="chat-chip" data-chat-scope="deckbuilder" data-chat-prompt="Bu destede 4 kopya olmayı hak eden eksik kartlar var mı?">4 kopya olmayı hak eden kartlar</button>
+            </div>
+            <div id="chatDeckbuilderMessages" class="chat-messages"></div>
+            <div id="chatDeckbuilderLive" class="chat-live-tools hidden"></div>
+            <form id="chatDeckbuilderForm" class="chat-form">
+              <input id="chatDeckbuilderInput" type="text" placeholder="Kart değişikliği, koleksiyon veya format yasallığı sor..." autocomplete="off" />
+              <button type="submit" id="chatDeckbuilderSendBtn" class="btn btn-gold">Gönder</button>
+              <button type="button" id="chatDeckbuilderStopBtn" class="btn btn-secondary hidden">■ Durdur</button>
+            </form>
+          </div>
+        </section>
+
+        <section id="ov-tab-cards" class="ov-tab-content">
+          <div id="ovCardsContent" class="deck-family-view"></div>
+        </section>
+      </div>
+
+      <div id="matchDetail" class="match-detail hidden">
+        <section class="match-header-card">
+          <div class="match-header-top">
+            <div class="match-title-row">
+              <button type="button" id="backToDeckBtn" class="btn btn-secondary btn-xs" title="Deste özet sayfasına dön">← Deste Özetine Dön</button>
+              <span id="detailResultBadge" class="badge"></span>
+              <h2 id="detailDeckName">-</h2>
+              <span id="detailManaBadge" class="badge badge-neutral"></span>
+            </div>
+            <div class="match-meta" id="detailMeta"></div>
+          </div>
+
+          <div class="stats-grid" id="detailStatsGrid"></div>
+
+          <div class="opening-hand-row">
+            <span class="label">Açılış Eli:</span>
+            <div id="detailOpeningHand" class="chip-row"></div>
+          </div>
+        </section>
+
+        <nav class="tabs">
+          <button class="tab active" data-tab="coach">✦ AI Koç Analizi</button>
+          <button class="tab" data-tab="timeline">📜 Tur Tur Akış</button>
+          <button class="tab" data-tab="deck">🃏 Deste Listesi</button>
+        </nav>
+
+        <section id="tab-coach" class="tab-content active">
+          <div class="coach-toolbar">
+            <div>
+              <h3>Gemini AI Koç Raporu</h3>
+              <p class="muted" id="coachModelInfo">Yerel kart metinleri ve görülen rakip elleri dahil edilerek analiz edilir.</p>
+            </div>
+            <button id="analyzeBtn" class="btn btn-primary">✦ Maçı Analiz Et</button>
+          </div>
+
+          <div id="coachEmpty" class="coach-placeholder">
+            Bu maç henüz analiz edilmedi. <strong>Maçı Analiz Et</strong> butonuna basarak kritik karar hatalarını, mana dağılımını ve sonraki maç için tek odak önerisini görebilirsin.
+          </div>
+
+          <div id="coachLoading" class="coach-loading hidden">
+            <div class="spinner"></div>
+            <span>Gemini maçı, kart metinlerini ve görülen rakip ellerini inceliyor...</span>
+          </div>
+
+          <div id="coachResult" class="coach-result hidden">
+            <div class="verdict-card">
+              <div class="card-kicker">HÜKÜM</div>
+              <p id="coachVerdict"></p>
+            </div>
+
+            <div class="takeaway-card">
+              <div class="card-kicker">SONRAKİ MAÇ İÇİN TEK ALIŞKANLIK</div>
+              <p id="coachTakeaway"></p>
+            </div>
+
+            <div class="two-col">
+              <div class="panel-card">
+                <h4>Ana Sebepler</h4>
+                <div id="coachReasons" class="reason-list"></div>
+              </div>
+              <div class="panel-card">
+                <h4>Kritik Karar Anları</h4>
+                <div id="coachMoments" class="moment-list"></div>
+              </div>
+            </div>
+
+            <div class="panel-card deck-note-card">
+              <div class="card-kicker">DESTE GÖZLEMİ</div>
+              <p id="coachDeckNote"></p>
+            </div>
+
+            <div class="panel-card qa-card">
+              <div class="qa-head">
+                <h4>Koça Takip Sorusu Sor</h4>
+                <button type="button" id="qaUpdateRecsBtn" class="btn btn-gold btn-xs" title="Bu yazışmadaki tercihleri dikkate alarak deste kart önerisini yeniden üret">✦ Kart Önerisini Yazışmaya Göre Güncelle</button>
+              </div>
+              <div id="qaHistory" class="qa-history"></div>
+              <form id="qaForm" class="qa-form">
+                <input id="qaInput" type="text" placeholder="Örn: Tur 8'de farklı bir hedef seçseydim ne olurdu?" />
+                <button type="submit" id="qaSubmitBtn" class="btn btn-secondary">Sor</button>
+              </form>
+            </div>
+          </div>
+        </section>
+
+        <section id="tab-timeline" class="tab-content">
+          <div id="timelineContainer" class="timeline"></div>
+        </section>
+
+        <section id="tab-deck" class="tab-content">
+          <div id="deckContainer" class="deck-grid"></div>
+        </section>
+      </div>
+    </main>
+  </div>
+
+  <!-- Bağlam Duyarlı Tam Deste Raporu / Meta Karşılaştır Modalı -->
+  <div id="deckAdvisorModal" class="modal hidden">
+    <div class="modal-backdrop" data-close="deckAdvisorModal"></div>
+    <div class="modal-dialog modal-xl">
+      <div class="modal-header">
+        <h3 id="advisorModalTitle">✦ Tam Deste Raporu</h3>
+        <button class="icon-btn" data-close="deckAdvisorModal">✕</button>
+      </div>
+      <div class="modal-body">
+        <div class="inventory-bar">
+          <div id="wcBadges" class="wc-badges">Envanter yükleniyor...</div>
+          <button id="refreshInvBtn" class="btn btn-secondary btn-xs" title="Koleksiyon ve Wildcard'ları yenile">↻ Yenile</button>
+        </div>
+
+        <div id="advisorReportSection" class="advisor-panel">
+          <div class="advisor-controls">
+            <select id="advisorDeckSelect" aria-label="Deste seçimi"></select>
+            <select id="advisorFormatSelect" aria-label="Format seçimi">
+              <option value="Standard" selected>Standard</option>
+              <option value="Alchemy">Alchemy</option>
+              <option value="Explorer">Explorer</option>
+              <option value="Historic">Historic</option>
+              <option value="Timeless">Timeless</option>
+            </select>
+            <select id="advisorLimitSelect" aria-label="Maç sayısı">
+              <option value="5">Son 5 maç</option>
+              <option value="10" selected>Son 10 maç</option>
+              <option value="15">Son 15 maç</option>
+            </select>
+            <div style="margin-left:auto;display:flex;gap:8px;align-items:center">
+              <button id="runFullReportBtn" class="btn btn-gold">✦ Tam Raporu Çalıştır</button>
+              <button id="stopFullReportBtn" class="btn btn-secondary hidden">■ Durdur</button>
+            </div>
+          </div>
+
+          <div id="pipelineHint" class="muted" style="font-size:0.82rem"></div>
+
+          <!-- Canlı SSE İlerleme Paneli -->
+          <div id="pipelineProgress" class="pipeline-box hidden">
+            <div class="pipeline-head">
+              <div style="display:flex;align-items:center;gap:10px">
+                <div id="pipelineSpinner" class="spinner"></div>
+                <strong id="pipelineStatusText">Hazırlanıyor...</strong>
+              </div>
+              <span id="pipelinePct" class="badge badge-gold">0%</span>
+            </div>
+            <div class="progress-track">
+              <div id="pipelineBar" class="progress-fill" style="width:0%"></div>
+            </div>
+            <div id="pipelineLog" class="pipeline-log"></div>
+          </div>
+        </div>
+
+        <div id="advisorCompareSection" class="advisor-panel hidden">
+          <div class="compare-ref-row">
+            <label for="compareRefDeckSelect" class="muted">Referans deste (ortak kart sayısı için):</label>
+            <select id="compareRefDeckSelect" aria-label="Referans deste"></select>
+          </div>
+          <p class="muted" style="margin:0">AetherHub, Untapped veya başka bir siteden kopyaladığın MTG Arena deste listesini buraya yapıştır; sahip olduğun kartlara ve wildcard bütçene göre eksik maliyetini anında hesaplayalım.</p>
+          <textarea id="compareTextarea" class="compare-textarea" rows="8" placeholder="Deck&#10;4 Healer's Hawk&#10;4 Ethereal Armor&#10;..."></textarea>
+          <div class="advisor-action-row">
+            <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+              <button type="button" id="comparePasteBtn" class="btn btn-secondary btn-xs">📋 Listeyi Yapıştır</button>
+              <span class="muted">Referans deste seçiliyse ortak kart sayısı da hesaplanır.</span>
+            </div>
+            <button id="runCompareBtn" class="btn btn-primary">⚖ Koleksiyonla Karşılaştır</button>
+          </div>
+          <div id="compareResult" class="compare-result"></div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Birleşik Ayarlar & Kurulum Modal -->
+  <div id="settingsModal" class="modal hidden">
+    <div class="modal-backdrop" data-close="settingsModal"></div>
+    <div class="modal-dialog modal-lg">
+      <div class="modal-header">
+        <h3>⚙ Ayarlar & Kurulum</h3>
+        <button class="icon-btn" data-close="settingsModal">✕</button>
+      </div>
+      <div class="modal-body">
+        <div class="settings-status-bar">
+          <div class="settings-status-items">
+            <span class="settings-status-item">MTGA: <span id="setupMtgaBadge" class="badge badge-neutral">Kontrol ediliyor...</span></span>
+            <span class="settings-status-item">Gemini API: <span id="setupApiBadge" class="badge badge-neutral">Kontrol ediliyor...</span></span>
+            <span class="settings-status-item">Overwolf: <span id="setupAssistantBadge" class="badge badge-neutral">Kontrol ediliyor...</span></span>
+          </div>
+          <button type="button" id="setupRefreshBtn" class="btn btn-secondary btn-xs">↻ Yenile</button>
+        </div>
+
+        <div class="view-toggle" role="group" style="align-self:flex-start">
+          <button type="button" id="settingsTabGeneral" class="toggle-btn active">⚙ Ayarlar & Yollar</button>
+          <button type="button" id="settingsTabGuide" class="toggle-btn">🧭 Kurulum Rehberi</button>
+        </div>
+
+        <div id="settingsPanelGeneral">
+          <form id="settingsForm" style="display:flex;flex-direction:column;gap:12px">
+            <div class="form-group">
+              <label for="apiKeyInput">Gemini API Anahtarı</label>
+              <div class="input-with-btn">
+                <input id="apiKeyInput" type="password" placeholder="AIza..." autocomplete="off" />
+                <button type="button" id="pasteApiKeyBtn" class="btn btn-secondary btn-xs">📋 Yapıştır</button>
+                <button type="button" class="btn btn-gold btn-xs" data-open-url="https://aistudio.google.com/apikey">↗ Anahtar Al</button>
+              </div>
+              <small id="apiKeyStatus" class="muted"></small>
+            </div>
+            <div class="form-group">
+              <label for="matchModelSelect">Tekli Maç Analizi & Soru-Cevap Modeli (Hızlı)</label>
+              <select id="matchModelSelect"></select>
+            </div>
+            <div class="form-group">
+              <label for="strategyModelSelect">Deste Özeti & Kart Önerisi Modeli (Derin Strateji)</label>
+              <select id="strategyModelSelect"></select>
+            </div>
+            <div class="form-group">
+              <label for="minMatchesInput">Yeni Kart Önerisi İçin Minimum Maç Sınırı (sürüm başına)</label>
+              <input id="minMatchesInput" type="number" min="0" max="50" value="5" />
+              <small class="muted">Aynı sürümle bu sayıdan az maç oynandıysa kart önerisi atlanır (kısır döngüyü önler; 0 = sınır yok).</small>
+            </div>
+            <div class="form-group">
+              <label for="mtgaDirInput">MTGA Oyun Klasörü (opsiyonel, boş bırakılırsa otomatik bulunur)</label>
+              <div class="input-with-btn">
+                <input id="mtgaDirInput" type="text" placeholder="D:\Games\MTGA" />
+                <button type="button" id="pickMtgaDirBtn" class="btn btn-secondary btn-xs">📁 Seç</button>
+              </div>
+              <small id="mtgaDirDetected" class="muted"></small>
+            </div>
+            <div class="form-group">
+              <label for="overwolfDirInput">Overwolf / AetherHub Önbellek Klasörü (opsiyonel, farklı yere kuruluysa)</label>
+              <div class="input-with-btn">
+                <input id="overwolfDirInput" type="text" placeholder="D:\Overwolf\CefBrowserCache" />
+                <button type="button" id="pickOverwolfDirBtn" class="btn btn-secondary btn-xs">📁 Seç</button>
+              </div>
+              <small id="overwolfDirDetected" class="muted"></small>
+            </div>
+            <div class="modal-footer" style="justify-content:space-between">
+              <button type="button" id="openDataDirBtn" class="btn btn-secondary btn-xs">📁 Veri Klasörünü Aç</button>
+              <div style="display:flex;gap:8px">
+                <button type="button" class="btn btn-secondary" data-close="settingsModal">Kapat</button>
+                <button type="submit" class="btn btn-primary">Kaydet</button>
+              </div>
+            </div>
+          </form>
+        </div>
+
+        <div id="settingsPanelGuide" class="hidden" style="display:flex;flex-direction:column;gap:12px">
+          <div class="setup-step" id="setupStepMtga">
+            <div class="setup-step-head">
+              <div>
+                <strong>1. MTG Arena & Detailed Logs</strong>
+                <span class="badge badge-neutral">Zorunlu</span>
+              </div>
+            </div>
+            <p class="muted" style="margin:0">Maçlarını otomatik okuyabilmek için MTG Arena oyun klasörünün bulunması (Steam/Epic/özel disk otomatik taranır) ve detaylı logların açık olması gerekir.</p>
+            <ol class="setup-ol">
+              <li>MTG Arena'yı aç → sağ üst <strong>⚙ Options</strong> → <strong>Account</strong>.</li>
+              <li><strong>Detailed Logs (Plugin Support)</strong> kutusunu işaretle.</li>
+              <li>Oyunu kapatıp tekrar aç (değişiklik yeniden başlatınca aktif olur).</li>
+            </ol>
+            <div class="setup-actions">
+              <button type="button" id="setupPickDirBtn" class="btn btn-secondary btn-xs">📁 MTGA Klasörü Seç</button>
+            </div>
+          </div>
+
+          <div class="setup-step" id="setupStepApi">
+            <div class="setup-step-head">
+              <div>
+                <strong>2. Gemini API Anahtarı</strong>
+                <span class="badge badge-neutral">AI Koç için Zorunlu</span>
+              </div>
+            </div>
+            <p class="muted" style="margin:0">Ücretsiz Google AI Studio anahtarın yalnızca senin bilgisayarında Windows DPAPI ile şifrelenerek saklanır.</p>
+            <div class="setup-inline-form">
+              <input id="setupApiInput" type="password" placeholder="AIza..." autocomplete="off" />
+              <button type="button" id="setupPasteApiBtn" class="btn btn-secondary btn-xs">📋 Yapıştır</button>
+              <button type="button" id="setupSaveApiBtn" class="btn btn-primary btn-xs">Kaydet</button>
+            </div>
+            <div class="setup-actions">
+              <button type="button" class="btn btn-gold btn-xs" data-open-url="https://aistudio.google.com/apikey">↗ Google AI Studio'dan Anahtar Al</button>
+            </div>
+          </div>
+
+          <div class="setup-step" id="setupStepOverwolf">
+            <div class="setup-step-head">
+              <div>
+                <strong>3. Overwolf & AetherHub MTGA Assistant</strong>
+                <span class="badge badge-blue">Opsiyonel — Tam Koleksiyon</span>
+              </div>
+            </div>
+            <p class="muted" style="margin:0">Maç analizi, deste kutuları ve oynadığın desteler bunlar <strong>olmadan da çalışır</strong>. Ancak MTGA kendi loguna tüm kart koleksiyonunu yazmadığı için, <strong>tüm koleksiyonuna göre 0 Wildcard önerileri</strong> alabilmek adına Overwolf + AetherHub MTGA Assistant gerekir.</p>
+            <ol class="setup-ol">
+              <li>Aşağıdaki resmi bağlantıdan <strong>AetherHub MTGA Assistant</strong>'ı indir (Overwolf kurulumunu kendi içinde getirir).</li>
+              <li>Kurulumdan sonra MTGA Assistant açıkken <strong>MTG Arena'yı bir kez başlat</strong> ve ana menüye kadar bekle.</li>
+              <li>Farklı bir veri/cache klasörü kullandıysan aşağıdan seç, ardından soldaki <strong>↻ Logları Tara</strong> butonuna bas.</li>
+            </ol>
+            <div class="setup-actions">
+              <button type="button" class="btn btn-gold btn-xs" data-open-url="https://mtgaassistant.net/">↗ AetherHub MTGA Assistant İndir</button>
+              <button type="button" class="btn btn-secondary btn-xs" data-open-url="https://www.overwolf.com/">↗ Overwolf Resmi Sitesi</button>
+              <button type="button" id="setupPickOverwolfBtn" class="btn btn-secondary btn-xs">📁 Overwolf Klasörü Seç</button>
+            </div>
+          </div>
+
+          <div class="setup-privacy">
+            <strong>Gizlilik & Güvenlik:</strong> Oyun belleğine müdahale edilmez; tüm loglar ve kart veritabanı salt-okunur okunur. Oyuncu/rakip adları toplanmaz. Yalnızca AI analizine gönderdiğin maç akışı kendi anahtarınla Google Gemini API'ye, kart görseli istekleri ise Scryfall'a iletilir.
+          </div>
+
+          <div class="modal-footer">
+            <button type="button" class="btn btn-primary" data-close="settingsModal">Tamam</button>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div id="cardHoverPreview" class="card-hover-preview hidden">
+    <img id="cardHoverImg" alt="Kart önizleme" />
+  </div>
+
+  <script src="/static/app.js?v=21"></script>
+</body>
+</html>

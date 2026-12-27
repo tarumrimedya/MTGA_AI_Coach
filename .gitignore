@@ -1,0 +1,45 @@
+# Environment & secrets
+.env
+.env.*
+!.env.example
+*.key
+*.pem
+
+# User runtime data, databases, logs, caches
+data/
+*.db
+*.db-wal
+*.db-shm
+*.log
+collection.json
+collection_cache.json
+formats_cache.json
+card_images/
+
+# Local debug transcripts & scratch scripts
+mac*_ozet.txt
+mac*_oyun*.txt
+mtga_collection.py
+
+# Local agent/editor configs
+.agents/
+.claude/
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# Python & virtualenvs
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+
+# Packaging & build artifacts
+dist/
+build/MTGA_AI_Koc/
+*.exe
+*.zip
+SHA256SUMS.txt
