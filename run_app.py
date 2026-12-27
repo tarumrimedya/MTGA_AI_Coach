@@ -1,4 +1,4 @@
-"""MTG Arena AI Koc baslatici: yerel sunucuyu acar ve tarayiciyi baslatir."""
+"""MTG Arena AI Coach baslatici: yerel sunucuyu acar ve tarayiciyi baslatir."""
 import argparse
 import threading
 import time
@@ -8,7 +8,7 @@ import uvicorn
 
 
 def main():
-    parser = argparse.ArgumentParser(description="MTG Arena AI Koc yerel web uygulamasi")
+    parser = argparse.ArgumentParser(description="MTG Arena AI Coach yerel web uygulamasi")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8765)
     parser.add_argument("--no-browser", action="store_true")
@@ -21,7 +21,7 @@ def main():
             webbrowser.open(url)
         threading.Thread(target=_open, daemon=True).start()
 
-    print(f"MTG Arena AI Koc calisiyor: {url}")
+    print(f"MTG Arena AI Coach calisiyor: {url}")
     uvicorn.run("app.main:app", host=args.host, port=args.port, reload=False)
 
 

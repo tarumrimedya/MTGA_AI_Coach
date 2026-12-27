@@ -1,4 +1,4 @@
-# MTG Arena AI Koç
+# MTG Arena AI Coach
 
 MTG Arena `Player.log` dosyalarını ve oyunun yerel kart veritabanını **salt-okunur** olarak inceleyen, Google Gemini AI ile maç analizi, görsel tur sahneleri ve koleksiyon/bütçe duyarlı kart önerileri üreten yerel web ve Windows masaüstü uygulaması.
 
@@ -38,7 +38,16 @@ pip install -r requirements-build.txt
 powershell -ExecutionPolicy Bypass -File build\build_windows.ps1
 ```
 
-Çıktılar `dist\MTGA_AI_Koc\MTGA_AI_Koc.exe`, `dist\MTGA_AI_Koc_Windows_x64.zip` ve `dist\SHA256SUMS.txt` olarak üretilir.
+Çıktılar `dist\MTGA_AI_Coach\MTGA_AI_Coach.exe`, `dist\MTGA_AI_Coach_Windows_x64.zip` ve `dist\SHA256SUMS.txt` olarak üretilir.
+
+### Otomatik GitHub Release
+
+Bir sürüm etiketi (`v*`) gönderdiğinizde [release.yml](.github/workflows/release.yml) GitHub Actions iş akışı Windows paketini otomatik derler, SHA-256 doğrulama özetini üretir ve GitHub Releases sayfasında yayınlar:
+
+```powershell
+git tag v0.1.0
+git push origin v0.1.0
+```
 
 ## Güvenlik ve Gizlilik
 

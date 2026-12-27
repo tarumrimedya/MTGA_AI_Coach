@@ -1,4 +1,4 @@
-"""MTG Arena AI Koc - FastAPI sunucusu ve arka plan Player.log izleyicisi."""
+"""MTG Arena AI Coach - FastAPI sunucusu ve arka plan Player.log izleyicisi."""
 import asyncio
 import html
 import os
@@ -112,7 +112,7 @@ async def lifespan(_app: FastAPI):
         task.cancel()
 
 
-app = FastAPI(title="MTG Arena AI Koc", lifespan=lifespan)
+app = FastAPI(title="MTG Arena AI Coach", lifespan=lifespan)
 
 
 @app.middleware("http")

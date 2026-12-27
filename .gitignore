@@ -40,6 +40,7 @@ __pycache__/
 # Packaging & build artifacts
 dist/
 build/MTGA_AI_Koc/
+build/MTGA_AI_Coach/
 *.exe
 *.zip
 SHA256SUMS.txt

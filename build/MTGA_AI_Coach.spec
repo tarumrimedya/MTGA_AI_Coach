@@ -77,7 +77,7 @@ exe = EXE(
     a.scripts,
     [],
     exclude_binaries=True,
-    name="MTGA_AI_Koc",
+    name="MTGA_AI_Coach",
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,
@@ -95,5 +95,5 @@ coll = COLLECT(
     strip=False,
     upx=False,
     upx_exclude=[],
-    name="MTGA_AI_Koc",
+    name="MTGA_AI_Coach",
 )

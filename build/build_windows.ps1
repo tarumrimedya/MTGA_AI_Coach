@@ -4,9 +4,13 @@ param(
 
 $ErrorActionPreference = "Stop"
 $Root = Resolve-Path "$PSScriptRoot\.."
-$Py = "$Root\.venv\Scripts\python.exe"
-$DistDir = "$Root\dist\MTGA_AI_Koc"
-$ZipPath = "$Root\dist\MTGA_AI_Koc_Windows_x64.zip"
+if (Test-Path "$Root\.venv\Scripts\python.exe") {
+  $Py = "$Root\.venv\Scripts\python.exe"
+} else {
+  $Py = (Get-Command python).Source
+}
+$DistDir = "$Root\dist\MTGA_AI_Coach"
+$ZipPath = "$Root\dist\MTGA_AI_Coach_Windows_x64.zip"
 $HashPath = "$Root\dist\SHA256SUMS.txt"
 
 Set-Location $Root
@@ -16,12 +20,12 @@ Write-Host "==> 1) Ikon uretiliyor..."
 if ($LASTEXITCODE -ne 0) { throw "Ikon uretimi basarisiz" }
 
 Write-Host "==> 2) Eski dist temizleniyor..."
-if (Test-Path $DistDir) { Remove-Item -Recurse -Force $DistDir }
-if (Test-Path $ZipPath) { Remove-Item -Force $ZipPath }
-if (Test-Path $HashPath) { Remove-Item -Force $HashPath }
+foreach ($old in @($DistDir, $ZipPath, $HashPath, "$Root\dist\MTGA_AI_Koc", "$Root\dist\MTGA_AI_Koc_Windows_x64.zip")) {
+  if (Test-Path $old) { Remove-Item -Recurse -Force $old }
+}
 
 Write-Host "==> 3) PyInstaller calistiriliyor..."
-& $Py -m PyInstaller --noconfirm --clean "$Root\build\MTGA_AI_Koc.spec"
+& $Py -m PyInstaller --noconfirm --clean "$Root\build\MTGA_AI_Coach.spec"
 if ($LASTEXITCODE -ne 0) { throw "PyInstaller build basarisiz" }
 
 Write-Host "==> 4) Gizli veri sizintisi kontrol ediliyor..."
@@ -37,7 +41,7 @@ Compress-Archive -Path "$DistDir\*" -DestinationPath $ZipPath -CompressionLevel 
 
 Write-Host "==> 6) SHA256SUMS.txt olusturuluyor..."
 $Hashes = @()
-foreach ($f in @("$DistDir\MTGA_AI_Koc.exe", $ZipPath)) {
+foreach ($f in @("$DistDir\MTGA_AI_Coach.exe", $ZipPath)) {
   $h = (Get-FileHash -Algorithm SHA256 $f).Hash.ToLower()
   $Hashes += "$h  $(Split-Path -Leaf $f)"
 }
@@ -60,6 +64,6 @@ if ($SeedLocalUserData) {
 
 Write-Host ""
 Write-Host "TAMAMLANDI:"
-Write-Host "  EXE: $DistDir\MTGA_AI_Koc.exe"
+Write-Host "  EXE: $DistDir\MTGA_AI_Coach.exe"
 Write-Host "  ZIP: $ZipPath"
 Write-Host "  SHA: $HashPath"

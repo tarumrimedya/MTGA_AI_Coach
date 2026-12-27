@@ -15,12 +15,12 @@ VSVersionInfo(
         StringTable(
           '040904B0',
           [
-            StringStruct('CompanyName', 'MTG Arena AI Koc'),
-            StringStruct('FileDescription', 'MTG Arena AI Koc Masaustu Uygulamasi'),
+            StringStruct('CompanyName', 'MTG Arena AI Coach'),
+            StringStruct('FileDescription', 'MTG Arena AI Coach Desktop App'),
             StringStruct('FileVersion', '1.0.0.0'),
-            StringStruct('InternalName', 'MTGA_AI_Koc'),
-            StringStruct('OriginalFilename', 'MTGA_AI_Koc.exe'),
-            StringStruct('ProductName', 'MTG Arena AI Koc'),
+            StringStruct('InternalName', 'MTGA_AI_Coach'),
+            StringStruct('OriginalFilename', 'MTGA_AI_Coach.exe'),
+            StringStruct('ProductName', 'MTG Arena AI Coach'),
             StringStruct('ProductVersion', '1.0.0'),
           ]
         )

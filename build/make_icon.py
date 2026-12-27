@@ -1,4 +1,4 @@
-"""MTG Arena AI Koc cok boyutlu Windows uygulama ikonu ureticisi."""
+"""MTG Arena AI Coach cok boyutlu Windows uygulama ikonu ureticisi."""
 from pathlib import Path
 from PIL import Image, ImageDraw
 

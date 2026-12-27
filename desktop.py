@@ -1,4 +1,4 @@
-"""MTG Arena AI Koc - 2-surecli Windows masaustu baslaticisi (pywebview UI + ayri --server sureci).
+"""MTG Arena AI Coach - 2-surecli Windows masaustu baslaticisi (pywebview UI + ayri --server sureci).
 
 Neden 2 surec?
 pywebview'in edgechromium WinForms/STA arayuz is parcacigi her HTTP isteginde Python GIL ister.
@@ -42,8 +42,8 @@ def _enable_dpi_awareness() -> None:
 
 from app import paths, security  # noqa: E402
 
-APP_TITLE = "MTG Arena AI Koç"
-MUTEX_NAME = "Local\\MTGA_AI_Koc_SingleInstance_v1"
+APP_TITLE = "MTG Arena AI Coach"
+MUTEX_NAME = "Local\\MTGA_AI_Coach_SingleInstance_v1"
 _mutex_handle = None
 
 
@@ -249,7 +249,7 @@ def _run_ui_mode() -> None:
     port = _pick_free_port(8765)
     url = f"http://127.0.0.1:{port}"
     session_token = secrets.token_urlsafe(32)
-    logger.info("MTG Arena AI Koc baslatiliyor (frozen=%s, data_dir=%s)", paths.IS_FROZEN, paths.APP_DATA_DIR)
+    logger.info("MTG Arena AI Coach baslatiliyor (frozen=%s, data_dir=%s)", paths.IS_FROZEN, paths.APP_DATA_DIR)
 
     if paths.IS_FROZEN:
         cmd = [sys.executable, "--server", "--port", str(port), "--parent-pid", str(os.getpid())]
@@ -325,7 +325,7 @@ def _run_ui_mode() -> None:
         if sys.platform == "win32":
             ctypes.windll.user32.MessageBoxW(
                 None,
-                f"MTG Arena AI Koç varsayılan tarayıcınızda açıldı:\n{url}\n\n"
+                f"MTG Arena AI Coach varsayılan tarayıcınızda açıldı:\n{url}\n\n"
                 "Uygulamayı kapatmak için bu penceredeki Tamam butonuna basın.",
                 APP_TITLE,
                 0x40,
