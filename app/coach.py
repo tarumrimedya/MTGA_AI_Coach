@@ -313,8 +313,155 @@ def _format_match_prompt(match: dict) -> str:
 
 
 FALLBACK_MODEL = "gemini-3.5-flash-lite"
+FREE_TIER_LIMITS: dict[str, dict[str, Any]] = {
+    "gemini-3.5-flash-lite": {"rpd": 1000, "rpm": 15, "label": "Gemini 3.5 Flash-Lite"},
+    "gemini-4-hydrogen": {"rpd": 20, "rpm": 5, "label": "Gemini 4 Hydrogen"},
+    "gemini-4-argon": {"rpd": 20, "rpm": 5, "label": "Gemini 4 Argon"},
+    "gemini-4-neon": {"rpd": 20, "rpm": 5, "label": "Gemini 4 Neon"},
+}
 _UNHEALTHY_UNTIL: dict[str, float] = {}
 _EXECUTOR = concurrent.futures.ThreadPoolExecutor(max_workers=4)
+
+
+def classify_api_error(exc: Exception) -> str:
+    msg = security.scrub_secrets(str(exc))
+    low = msg.lower()
+    is_429 = "429" in msg or "resource_exhausted" in low or "rate limit" in low or "quota" in low
+    if is_429:
+        if "per day" in low or "daily" in low or "rpd" in low:
+            return "429_rpd"
+        return "429_rpm"
+    if "503" in msg or "service unavailable" in low or "overloaded" in low:
+        return "503"
+    if "timed out" in low or "timeout" in type(exc).__name__.lower():
+        return "timeout"
+    return "error"
+
+
+def get_quota_status() -> dict[str, Any]:
+    """Yerel api_usage sayaclarindan ve canli cooldown bilgisinden Gemini Free API kota durumunu dondurur."""
+    pt_info = db.get_pt_day_info()
+    counts = db.get_api_usage_counts(pt_info["pt_day"], rpm_window_sec=60.0)
+    match_model = get_match_model()
+    strategy_model = get_strategy_model()
+    now_mono = time.monotonic()
+    now_wall = time.time()
+
+    ordered_models: list[str] = []
+    for mdl in [strategy_model, match_model, FALLBACK_MODEL, *sorted(counts.keys())]:
+        if mdl and mdl not in ordered_models:
+            ordered_models.append(mdl)
+
+    model_rows: list[dict[str, Any]] = []
+    state_by_id: dict[str, dict[str, Any]] = {}
+    for mdl in ordered_models:
+        limits = FREE_TIER_LIMITS.get(mdl, {"rpd": 20, "rpm": 5, "label": mdl})
+        c = counts.get(mdl, {})
+        used_today = int(c.get("ok_today", 0))
+        rpd_limit = int(limits["rpd"])
+        rpm_used = int(c.get("rpm_used", 0))
+        rpm_limit = int(limits["rpm"])
+        hit_429_rpd = int(c.get("rpd_429_today", 0)) > 0
+        last_err_ts = float(c.get("last_error_ts") or 0.0)
+        last_err_status = str(c.get("last_error_status") or "")
+        hit_503_recent = last_err_status == "503" and (now_wall - last_err_ts) < 600.0
+        cooldown_sec = max(0, int(_UNHEALTHY_UNTIL.get(mdl, 0.0) - now_mono))
+        pct = 100 if (hit_429_rpd or used_today >= rpd_limit) else min(100, round((used_today / max(1, rpd_limit)) * 100))
+
+        if hit_429_rpd or used_today >= rpd_limit:
+            st = "exhausted"
+        elif cooldown_sec > 0 or hit_503_recent:
+            st = "busy"
+        elif pct >= 75 or rpm_used >= rpm_limit:
+            st = "warn"
+        else:
+            st = "ok"
+
+        roles: list[str] = []
+        if mdl == strategy_model:
+            roles.append("Strateji")
+        if mdl == match_model:
+            roles.append("Maç")
+        if mdl == FALLBACK_MODEL and mdl not in (strategy_model, match_model):
+            roles.append("Yedek")
+
+        row = {
+            "id": mdl,
+            "label": limits["label"],
+            "roles": roles,
+            "used_today": used_today,
+            "rpd_limit": rpd_limit,
+            "pct": pct,
+            "rpm_used": rpm_used,
+            "rpm_limit": rpm_limit,
+            "rpd_429_today": int(c.get("rpd_429_today", 0)),
+            "rpm_429_today": int(c.get("rpm_429_today", 0)),
+            "busy_503_today": int(c.get("busy_503_today", 0)),
+            "hit_429_rpd": hit_429_rpd,
+            "hit_503_recent": hit_503_recent,
+            "cooldown_sec": cooldown_sec,
+            "state": st,
+        }
+        model_rows.append(row)
+        state_by_id[mdl] = row
+
+    severity = {"ok": 0, "warn": 1, "busy": 2, "exhausted": 3}
+    primary = state_by_id.get(strategy_model) or (model_rows[0] if model_rows else None)
+    match_row = state_by_id.get(match_model)
+    overall_state = "ok"
+    for r in (primary, match_row):
+        if r and severity.get(r["state"], 0) > severity.get(overall_state, 0):
+            overall_state = r["state"]
+
+    if primary:
+        if primary["state"] == "exhausted":
+            pill_text = f"API: Sınır ({primary['used_today']}/{primary['rpd_limit']})"
+        elif primary["state"] == "busy":
+            pill_text = "API: Yoğun (503)"
+        else:
+            pill_text = f"API: {primary['used_today']}/{primary['rpd_limit']}"
+    else:
+        pill_text = "API: -"
+
+    if overall_state == "exhausted":
+        if strategy_model != FALLBACK_MODEL:
+            guidance = (
+                f"{strategy_model} günlük ücretsiz sınırına ulaştı. İstersen tek tıkla "
+                f"yüksek kotalı {FALLBACK_MODEL} modeline geçebilir veya ~{pt_info['reset_in_text']} bekleyebilirsin."
+            )
+        else:
+            guidance = (
+                f"Ücretsiz API günlük sınırı doldu. Yaklaşık {pt_info['reset_in_text']} sonra "
+                "sıfırlanır veya Google AI Studio'dan ücretli plana geçebilirsin."
+            )
+    elif overall_state == "busy":
+        guidance = (
+            "Seçili model son dakikalarda yoğunluk (503) veya zaman aşımı verdi; sistem "
+            "otomatik olarak Gemini 3.5 Flash-Lite'a düşüyor. Kesintisiz yanıt için ekonomik moda geçebilirsin."
+        )
+    elif overall_state == "warn":
+        guidance = (
+            "Günlük veya dakikalık ücretsiz kota sınırına yaklaşıyorsun. "
+            "Toplu analiz öncesi istek aralığı bırakman veya Flash-Lite kullanman önerilir."
+        )
+    else:
+        guidance = "Ücretsiz API kotan rahat görünüyor. Günlük sayaçlar yerel kullanıma göre hesaplanır (PT gece yarısı sıfırlanır)."
+
+    can_switch_eco = strategy_model != FALLBACK_MODEL and overall_state != "ok"
+
+    return {
+        "pt_day": pt_info["pt_day"],
+        "reset_in_seconds": pt_info["reset_in_seconds"],
+        "reset_in_text": pt_info["reset_in_text"],
+        "strategy_model": strategy_model,
+        "match_model": match_model,
+        "fallback_model": FALLBACK_MODEL,
+        "overall_state": overall_state,
+        "pill_text": pill_text,
+        "guidance": guidance,
+        "can_switch_eco": can_switch_eco,
+        "models": model_rows,
+    }
 
 
 def _call_interaction(client: genai.Client, **kwargs):
@@ -349,9 +496,11 @@ def _call_interaction(client: genai.Client, **kwargs):
         try:
             res = fut.result(timeout=hard_timeout + 2.0)
             _UNHEALTHY_UNTIL.pop(mdl, None)
+            db.record_api_call(mdl, "ok", kind="coach")
             return res, mdl
         except concurrent.futures.TimeoutError as exc:
             last_exc = exc
+            db.record_api_call(mdl, "timeout", kind="coach")
             if has_fallback:
                 _UNHEALTHY_UNTIL[mdl] = time.monotonic() + 600.0
                 continue
@@ -360,6 +509,7 @@ def _call_interaction(client: genai.Client, **kwargs):
             ) from exc
         except Exception as exc:
             last_exc = exc
+            db.record_api_call(mdl, classify_api_error(exc), kind="coach")
             msg = security.scrub_secrets(str(exc))
             low = msg.lower()
             is_503 = "503" in msg or "Service Unavailable" in msg or "overloaded" in low

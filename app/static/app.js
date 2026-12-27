@@ -491,6 +491,7 @@ async function loadSummaryAndMatches() {
     ? "Loglar taranıyor..."
     : `${st.total} maç • ${st.wins}G / ${st.losses}M (%${st.winrate}) • Flood: ${st.floods} / Screw: ${st.screws}`;
   $("matchCount").textContent = `${state.matches.length} maç`;
+  if (summary.quota) renderQuotaWidget(summary.quota);
 
   state.mtgaStatus = summary.mtga_status || {};
   if (summary.syncing) {
@@ -1915,7 +1916,9 @@ $("analyzeBtn").addEventListener("click", async () => {
     renderCoachPanel(state.currentMatch);
     await loadSummaryAndMatches();
     showToast("Maç analizi tamamlandı!");
+    refreshQuota();
   } catch (err) {
+    refreshQuota();
     $("coachLoading").classList.add("hidden");
     $("analyzeBtn").disabled = false;
     if (state.currentMatch.analysis) $("coachResult").classList.remove("hidden");
@@ -1940,7 +1943,9 @@ $("qaForm").addEventListener("submit", async (e) => {
     state.currentMatch.qa = [...(state.currentMatch.qa || []), item];
     renderQaList(state.currentMatch.qa);
     input.value = "";
+    refreshQuota();
   } catch (err) {
+    refreshQuota();
     showToast(err.message, 5000);
   } finally {
     $("qaSubmitBtn").disabled = false;
@@ -3091,6 +3096,7 @@ async function sendDeckChat(scope, textOverride = null) {
       }
     }
   } finally {
+    refreshQuota();
     if (state.chatAbort[scope] === ctrl) {
       state.chatAbort[scope] = null;
       state.chatBusy[scope] = false;
@@ -3380,5 +3386,138 @@ $("openDataDirBtn")?.addEventListener("click", async () => {
     box.classList.add("hidden");
   });
 })();
+
+// --- Gemini Free API Kota Gostergesi & Yonlendirme ---
+function renderQuotaWidget(q) {
+  if (!q) return;
+  const pillBtn = $("quotaPillBtn");
+  const dot = $("quotaDot");
+  const pillText = $("quotaPillText");
+  const pop = $("quotaPopover");
+  if (!pillBtn || !dot || !pillText || !pop) return;
+
+  const st = q.overall_state || "ok";
+  pillBtn.classList.remove("ok", "warn", "busy", "exhausted");
+  pillBtn.classList.add(st);
+  dot.classList.remove("ok", "warn", "busy", "exhausted");
+  dot.classList.add(st);
+  pillText.textContent = q.pill_text || "API: -";
+
+  const modelsHtml = (q.models || [])
+    .map((m) => {
+      const roles = (m.roles || [])
+        .map((r) => `<span class="badge ${r === "Strateji" ? "badge-gold" : "badge-neutral"}">${escapeHtml(r)}</span>`)
+        .join("");
+      const cool = m.cooldown_sec > 0 ? ` • Bekleme: ${Math.ceil(m.cooldown_sec / 60)} dk` : "";
+      const errNote = m.hit_429_rpd
+        ? " • 429 günlük sınır"
+        : m.hit_503_recent
+        ? " • Son 10 dk 503"
+        : "";
+      return `
+        <div class="quota-model-row">
+          <div class="quota-model-top">
+            <span class="quota-model-name">${escapeHtml(m.label)} ${roles}</span>
+            <span class="muted">${m.used_today} / ${m.rpd_limit}</span>
+          </div>
+          <div class="quota-bar-track">
+            <div class="quota-bar-fill ${escapeHtml(m.state)}" style="width:${Math.max(2, m.pct)}%"></div>
+          </div>
+          <div class="quota-model-sub">
+            <span>Dakikalık (RPM): ${m.rpm_used}/${m.rpm_limit}${escapeHtml(cool)}</span>
+            <span>${m.pct}%${escapeHtml(errNote)}</span>
+          </div>
+        </div>
+      `;
+    })
+    .join("");
+
+  const ecoBtnHtml = q.can_switch_eco
+    ? `<button type="button" id="quotaSwitchEcoBtn" class="btn btn-gold btn-xs" style="align-self:flex-start">⚡ Ekonomik Moda Geç (Flash-Lite)</button>`
+    : "";
+
+  pop.innerHTML = `
+    <div class="quota-head">
+      <div>
+        <strong>⚡ Gemini Free API Durumu</strong>
+        <div class="quota-reset">Günlük sıfırlanma: ~${escapeHtml(q.reset_in_text || "-")} (PT)</div>
+      </div>
+      <button type="button" id="quotaRefreshBtn" class="btn btn-secondary btn-xs" title="Yenile">↻</button>
+    </div>
+    <div class="quota-guidance ${escapeHtml(st)}">
+      <span>${escapeHtml(q.guidance || "")}</span>
+      ${ecoBtnHtml}
+    </div>
+    <div class="quota-models">${modelsHtml}</div>
+    <div class="quota-actions">
+      <button type="button" id="quotaOpenUsageBtn" class="btn btn-secondary btn-xs">↗ AI Studio Kota / Plan</button>
+      <button type="button" id="quotaOpenSettingsBtn" class="btn btn-secondary btn-xs">⚙ Model Ayarları</button>
+    </div>
+    <div class="quota-footnote">Not: Google AI Studio gerçek kotayı dışarıya API ile vermez; sayaçlar bu cihazdaki isteklerden ve 429/503 yanıtlarından hesaplanır.</div>
+  `;
+
+  pop.querySelector("#quotaRefreshBtn")?.addEventListener("click", async () => {
+    await refreshQuota();
+    showToast("API kota durumu yenilendi.");
+  });
+  pop.querySelector("#quotaSwitchEcoBtn")?.addEventListener("click", async (e) => {
+    const btn = e.currentTarget;
+    btn.disabled = true;
+    try {
+      await api("/api/settings", {
+        method: "POST",
+        body: JSON.stringify({ gemini_strategy_model: q.fallback_model || "gemini-3.5-flash-lite" }),
+      });
+      await loadSummaryAndMatches();
+      showToast("Strateji modeli Gemini 3.5 Flash-Lite'a geçirildi!");
+    } catch (err) {
+      showToast(`Model değiştirilemedi: ${err.message}`);
+    } finally {
+      btn.disabled = false;
+    }
+  });
+  pop.querySelector("#quotaOpenUsageBtn")?.addEventListener("click", async () => {
+    try {
+      await api("/api/system/open-url", {
+        method: "POST",
+        body: JSON.stringify({ url: "https://aistudio.google.com/usage" }),
+      });
+    } catch (err) {
+      showToast(`Bağlantı açılamadı: ${err.message}`);
+    }
+  });
+  pop.querySelector("#quotaOpenSettingsBtn")?.addEventListener("click", () => {
+    pop.classList.add("hidden");
+    openSettingsModal("general");
+  });
+}
+
+async function refreshQuota() {
+  try {
+    const q = await api("/api/quota");
+    renderQuotaWidget(q);
+  } catch {
+    // sessizce yoksay
+  }
+}
+
+$("quotaPillBtn")?.addEventListener("click", (e) => {
+  e.stopPropagation();
+  const pop = $("quotaPopover");
+  if (!pop) return;
+  const opening = pop.classList.contains("hidden");
+  pop.classList.toggle("hidden", !opening);
+  if (opening) refreshQuota();
+});
+
+document.addEventListener("click", (e) => {
+  const pop = $("quotaPopover");
+  if (!pop || pop.classList.contains("hidden")) return;
+  if (!e.target.closest(".quota-wrap")) pop.classList.add("hidden");
+});
+
+document.addEventListener("keydown", (e) => {
+  if (e.key === "Escape") $("quotaPopover")?.classList.add("hidden");
+});
 
 loadSummaryAndMatches().catch((err) => showToast(`Başlatma hatası: ${err.message}`));

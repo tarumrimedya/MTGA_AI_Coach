@@ -366,9 +366,11 @@ async def _call_create(client: Any, kwargs: dict[str, Any], candidates: list[str
                     timeout=step_timeout + 3.0,
                 )
                 coach._UNHEALTHY_UNTIL.pop(mdl, None)
+                db.record_api_call(mdl, "ok", kind="chat")
                 return res, mdl
             except Exception as exc:
                 last_exc = exc
+                db.record_api_call(mdl, coach.classify_api_error(exc), kind="chat")
                 if not has_fallback and attempt == 0 and _is_transient_503(exc):
                     await asyncio.sleep(1.5)
                     continue

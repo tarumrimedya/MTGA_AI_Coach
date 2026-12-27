@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>MTG Arena AI Coach</title>
-  <link rel="stylesheet" href="/static/styles.css?v=22" />
+  <link rel="stylesheet" href="/static/styles.css?v=23" />
 </head>
 <body>
   <header class="topbar">
@@ -16,6 +16,13 @@
       </div>
     </div>
     <div class="topbar-actions">
+      <div class="quota-wrap">
+        <button type="button" id="quotaPillBtn" class="btn btn-secondary quota-pill" title="Gemini Free API kota ve model durumu">
+          <span id="quotaDot" class="quota-dot ok"></span>
+          <span id="quotaPillText">API: -</span>
+        </button>
+        <div id="quotaPopover" class="quota-popover hidden" role="dialog" aria-label="Gemini API Kota Durumu"></div>
+      </div>
       <button id="settingsBtn" class="btn btn-secondary">⚙ Ayarlar</button>
     </div>
   </header>
@@ -459,6 +466,6 @@
     <img id="cardHoverImg" alt="Kart önizleme" />
   </div>
 
-  <script src="/static/app.js?v=23"></script>
+  <script src="/static/app.js?v=24"></script>
 </body>
 </html>

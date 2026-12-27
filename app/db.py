@@ -3,8 +3,10 @@ import contextlib
 import json
 import re
 import sqlite3
-from datetime import datetime, timezone
+import time
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 from app import paths
 
@@ -162,6 +164,19 @@ def init_db() -> None:
                 in_arena INTEGER DEFAULT 1,
                 updated_at TEXT NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS api_usage (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                model TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                status TEXT NOT NULL,
+                pt_day TEXT NOT NULL,
+                created_at_ts REAL NOT NULL,
+                created_at TEXT NOT NULL
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_api_usage_day ON api_usage(pt_day, model);
+            CREATE INDEX IF NOT EXISTS idx_api_usage_ts ON api_usage(created_at_ts);
             """
         )
         cols = {row["name"] for row in conn.execute("PRAGMA table_info(cross_insights)").fetchall()}
@@ -897,3 +912,116 @@ def get_known_cards_for_family(deck_family: str | None = None) -> list[str]:
             pass
 
     return sorted(names)
+
+
+def get_pt_day_info() -> dict:
+    """Google Gemini gunluk kotasi icin Pasifik Saat Dilimi (PT) gununu ve sifirlanma suresini dondurur."""
+    try:
+        tz = ZoneInfo("America/Los_Angeles")
+    except Exception:
+        tz = timezone(timedelta(hours=-8))
+    now_pt = datetime.now(tz)
+    next_midnight = (now_pt + timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
+    reset_sec = max(60, int((next_midnight - now_pt).total_seconds()))
+    hours = reset_sec // 3600
+    mins = (reset_sec % 3600) // 60
+    reset_text = f"{hours} sa {mins} dk" if hours > 0 else f"{mins} dk"
+    return {
+        "pt_day": now_pt.strftime("%Y-%m-%d"),
+        "reset_in_seconds": reset_sec,
+        "reset_in_text": reset_text,
+    }
+
+
+def record_api_call(model: str, status: str, kind: str = "coach") -> None:
+    """Gemini API cagri sonucunu yerel api_usage tablosuna kaydeder."""
+    try:
+        pt_day = get_pt_day_info()["pt_day"]
+        with get_conn() as conn:
+            conn.execute(
+                """
+                INSERT INTO api_usage (model, kind, status, pt_day, created_at_ts, created_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (model, kind, status, pt_day, time.time(), utc_now()),
+            )
+    except Exception:
+        pass
+
+
+def get_api_usage_counts(pt_day: str, rpm_window_sec: float = 60.0) -> dict[str, dict]:
+    """Belirli PT gunu ve son 60 sn penceresi icin model bazli cagri ozetlerini dondurur."""
+    cutoff = time.time() - rpm_window_sec
+    with get_conn() as conn:
+        day_rows = conn.execute(
+            """
+            SELECT model,
+                   SUM(CASE WHEN status = 'ok' THEN 1 ELSE 0 END) AS ok_today,
+                   SUM(CASE WHEN status = '429_rpd' THEN 1 ELSE 0 END) AS rpd_429_today,
+                   SUM(CASE WHEN status = '429_rpm' THEN 1 ELSE 0 END) AS rpm_429_today,
+                   SUM(CASE WHEN status = '503' THEN 1 ELSE 0 END) AS busy_503_today,
+                   SUM(CASE WHEN status = 'timeout' THEN 1 ELSE 0 END) AS timeout_today,
+                   COUNT(*) AS total_today
+            FROM api_usage
+            WHERE pt_day = ?
+            GROUP BY model
+            """,
+            (pt_day,),
+        ).fetchall()
+        err_rows = conn.execute(
+            """
+            SELECT u.model, u.status, u.created_at_ts
+            FROM api_usage u
+            INNER JOIN (
+                SELECT model, MAX(created_at_ts) AS max_ts
+                FROM api_usage
+                WHERE status != 'ok' AND pt_day = ?
+                GROUP BY model
+            ) latest ON u.model = latest.model AND u.created_at_ts = latest.max_ts
+            """,
+            (pt_day,),
+        ).fetchall()
+        rpm_rows = conn.execute(
+            """
+            SELECT model, COUNT(*) AS rpm_used
+            FROM api_usage
+            WHERE created_at_ts >= ? AND status IN ('ok', '429_rpm', '429_rpd')
+            GROUP BY model
+            """,
+            (cutoff,),
+        ).fetchall()
+
+    out: dict[str, dict] = {}
+    for r in day_rows:
+        out[r["model"]] = {
+            "ok_today": int(r["ok_today"] or 0),
+            "rpd_429_today": int(r["rpd_429_today"] or 0),
+            "rpm_429_today": int(r["rpm_429_today"] or 0),
+            "busy_503_today": int(r["busy_503_today"] or 0),
+            "timeout_today": int(r["timeout_today"] or 0),
+            "total_today": int(r["total_today"] or 0),
+            "last_error_ts": 0.0,
+            "last_error_status": "",
+            "rpm_used": 0,
+        }
+    for er in err_rows:
+        item = out.setdefault(
+            er["model"],
+            {
+                "ok_today": 0,
+                "rpd_429_today": 0,
+                "rpm_429_today": 0,
+                "busy_503_today": 0,
+                "timeout_today": 0,
+                "total_today": 0,
+                "last_error_ts": 0.0,
+                "last_error_status": "",
+                "rpm_used": 0,
+            },
+        )
+        item["last_error_ts"] = float(er["created_at_ts"] or 0.0)
+        item["last_error_status"] = str(er["status"] or "")
+    for rr in rpm_rows:
+        if rr["model"] in out:
+            out[rr["model"]]["rpm_used"] = int(rr["rpm_used"] or 0)
+    return out

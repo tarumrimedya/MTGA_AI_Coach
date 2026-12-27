@@ -32,6 +32,7 @@ _shutdown_cb: Callable[[], None] | None = None
 
 _ALLOWED_EXTERNAL_URLS = {
     "https://aistudio.google.com/apikey",
+    "https://aistudio.google.com/usage",
     "https://mtgaassistant.net/",
     "https://www.overwolf.com/",
 }
@@ -238,6 +239,11 @@ async def trigger_sync():
     return res
 
 
+@app.get("/api/quota")
+def get_quota():
+    return coach.get_quota_status()
+
+
 @app.get("/api/summary")
 def get_summary():
     return {
@@ -250,6 +256,7 @@ def get_summary():
         "min_matches_for_rec": int(db.get_setting("min_matches_for_rec", "5") or 5),
         "syncing": _syncing,
         "mtga_status": _get_mtga_status(),
+        "quota": coach.get_quota_status(),
     }
 
 
