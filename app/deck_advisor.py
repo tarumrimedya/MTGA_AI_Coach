@@ -1272,10 +1272,23 @@ def generate_deck_recommendations(
             line += f" | Deste notu: {full['analysis'].get('deck_note', '')}"
         match_notes.append(line)
 
+    # Yeni surumde 5'ten az mac varsa ailedeki diger surumlerden de son mac notlarini ekle
+    fam_name, _ = db.split_deck_family(deck_name)
+    if len(recent_matches) < 5:
+        other_matches = [
+            m for m in db.list_matches(limit=12, deck_family=fam_name) if m.get("deck_name") != deck_name
+        ][:4]
+        for om in other_matches:
+            full = db.get_match(om["id"])
+            st = om.get("stats") or {}
+            line = f"- (Onceki surum {om.get('deck_version')} #{om['id']}, {om['winner']}, {om['turns']} tur, mana={st.get('mana_status')})"
+            if full and full.get("analysis"):
+                line += f" | Deste notu: {full['analysis'].get('deck_note', '')}"
+            match_notes.append(line)
+
     cross = db.get_latest_cross_insight(deck_name=deck_name)
     if not cross:
-        fam, _ = db.split_deck_family(deck_name)
-        cross = db.get_latest_cross_insight(deck_name=f"{fam} (Tum Surumler)")
+        cross = db.get_latest_cross_insight(deck_name=f"{fam_name} (Tum Surumler)")
     if cross:
         match_notes.append(f"- Coklu Mac Ana Oneri: {cross.get('one_recommendation', '')}")
         match_notes.append(f"- Coklu Mac Deste Sinyali: {cross.get('deck_signal', '')}")
@@ -1285,11 +1298,14 @@ def generate_deck_recommendations(
     # Kısır donguyu (flip-flop) onlemek icin onceki oneriyi ve surum A/B performansini ekle
     prev_rec = db.get_latest_deck_recommendation(deck_name)
     history_lines: list[str] = []
-    fam_name, _ = db.split_deck_family(deck_name)
-    fam_stats = next((f for f in db.get_summary_stats().get("families", []) if f["family"] == fam_name), None)
-    if fam_stats and len(fam_stats.get("versions") or []) > 1:
-        ver_parts = [f"{v['version']}: {v['wins']}G/{v['losses']}M ({v['total']} mac)" for v in fam_stats["versions"]]
-        history_lines.append("Surum A/B Performansi: " + " | ".join(ver_parts))
+    evo_prompt = db.format_family_evolution_prompt(db.build_family_evolution(fam_name))
+    if evo_prompt:
+        history_lines.append(evo_prompt)
+    else:
+        fam_stats = next((f for f in db.get_summary_stats().get("families", []) if f["family"] == fam_name), None)
+        if fam_stats and len(fam_stats.get("versions") or []) > 1:
+            ver_parts = [f"{v['version']}: {v['wins']}G/{v['losses']}M ({v['total']} mac)" for v in fam_stats["versions"]]
+            history_lines.append("Surum A/B Performansi: " + " | ".join(ver_parts))
     if prev_rec:
         prev_tiers = prev_rec.get("tiers") or []
         if prev_tiers:
@@ -1397,6 +1413,8 @@ def generate_deck_recommendations(
         "- YALNIZCA mevcut destede gercekten bulunan kartlari cikar (destede olmayan karti asla 'cuts' icine yazma).\n"
         "- Temel topraklar haric hicbir kartin toplam kopya sayisi 4'u GECEMEZ (destede zaten 4 kopya olan bir karti 'adds' icine yazma!).\n"
         "- Onceki iterasyonda cikarilan kartlari, yeni surumun performansi acikca dusmedikce geri ekleme (kisir donguye girme).\n"
+        "- SURUM A/B DEGISIKLIK HAFIZASI: Onceki surumden bu surume yapilan degisikliklerden maclarda ise yarayanlari "
+        "(or. WR artisi, mana screw azalmasi, yeni eklenen kartin etkinligi) KORU; performansi dusuren degisiklikleri ise gerekcesiyle geri al.\n"
         f"{sixty_rule}\n"
         "- KOMBO & SINERJI KORUMA: Mevcut destedeki yaratik/tip sinerjilerini (or. Changeling + Demon, Room iki yuzleri vb.) "
         "ve mana dengesini koru. Yaratik sayisi dusuk bir desteye sacrifice motoru isteyen agir kartlar yigma; "
@@ -1556,3 +1574,109 @@ def apply_chat_draft_to_recommendations(
         "match_record": {"wins": wins, "losses": losses, "total": len(recent_matches)},
     }
     return db.save_deck_recommendation(deck_name, format_name or draft.get("format_name") or "Standard", actual_model, payload)
+
+
+def annotate_recommendation_with_subdecks(rec: dict | None) -> dict | None:
+    """Her oneri kademesinin `arena_export` listesini ayni ailedeki kardes alt destelerle karsilastirir.
+
+    Birebir eslesen bir alt deste varsa `tier["existing_subdeck"]` alanini ekler (DB satirini bozmadan).
+    """
+    if not rec:
+        return None
+    rec_deck = (rec.get("deck_name") or "").strip()
+    tiers = rec.get("tiers") or []
+    if not rec_deck or not tiers:
+        return rec
+
+    fam, _ = db.split_deck_family(rec_deck)
+    min_matches = int(db.get_setting("min_matches_for_rec", "5") or 5)
+
+    ver_decks: dict[str, Counter[str]] = {}
+    ver_stats: dict[str, dict[str, Any]] = {}
+    with db.get_conn() as conn:
+        match_rows = conn.execute(
+            "SELECT deck_name, winner, deck_list_json FROM matches ORDER BY id ASC"
+        ).fetchall()
+        snap_rows = conn.execute(
+            "SELECT deck_name, deck_list_json FROM deck_snapshots WHERE deck_family = ?",
+            (fam,),
+        ).fetchall()
+
+    for r in match_rows:
+        dn = (r["deck_name"] or "").strip()
+        if not dn:
+            continue
+        r_fam, r_ver = db.split_deck_family(dn)
+        if r_fam != fam:
+            continue
+        st = ver_stats.setdefault(
+            dn, {"name": dn, "version": r_ver, "wins": 0, "losses": 0, "total": 0}
+        )
+        st["total"] += 1
+        if r["winner"] == "SEN":
+            st["wins"] += 1
+        elif r["winner"] == "RAKIP":
+            st["losses"] += 1
+        try:
+            dl = json.loads(r["deck_list_json"] or "[]")
+            if isinstance(dl, list) and dl:
+                ver_decks[dn] = Counter({_norm_card_name(c["name"]).lower(): int(c["qty"]) for c in dl if c.get("name") and int(c.get("qty") or 0) > 0})
+        except Exception:
+            pass
+
+    for sr in snap_rows:
+        dn = (sr["deck_name"] or "").strip()
+        if not dn or dn in ver_decks:
+            continue
+        r_fam, r_ver = db.split_deck_family(dn)
+        if r_fam != fam:
+            continue
+        ver_stats.setdefault(dn, {"name": dn, "version": r_ver, "wins": 0, "losses": 0, "total": 0})
+        try:
+            dl = json.loads(sr["deck_list_json"] or "[]")
+            if isinstance(dl, list) and dl:
+                ver_decks[dn] = Counter({_norm_card_name(c["name"]).lower(): int(c["qty"]) for c in dl if c.get("name") and int(c.get("qty") or 0) > 0})
+        except Exception:
+            pass
+
+    out = dict(rec)
+    new_tiers: list[dict[str, Any]] = []
+    for t in tiers:
+        tc = dict(t)
+        tc.pop("existing_subdeck", None)
+        exp = tc.get("arena_export") or ""
+        if exp:
+            parsed_main, _ = parse_arena_deck(exp)
+            t_low = Counter({_norm_card_name(k).lower(): int(v) for k, v in parsed_main.items() if int(v) > 0})
+            if t_low:
+                matched_candidates: list[dict[str, Any]] = []
+                for vn, vc in ver_decks.items():
+                    if vn.lower() == rec_deck.lower():
+                        continue
+                    diff = sum((t_low - vc).values()) + sum((vc - t_low).values())
+                    if diff == 0:
+                        st = ver_stats.get(vn) or {"name": vn, "version": db.split_deck_family(vn)[1], "wins": 0, "losses": 0, "total": 0}
+                        matched_candidates.append(st)
+                if matched_candidates:
+                    # Birden fazla eslesmede once oynanmis olani tercih et
+                    matched_candidates.sort(key=lambda x: (-int(x["total"]), x["name"]))
+                    best = matched_candidates[0]
+                    tot = int(best["total"])
+                    wins = int(best["wins"])
+                    losses = int(best["losses"])
+                    decided = wins + losses
+                    wr = round((wins / decided) * 100) if decided > 0 else None
+                    status = "not_played" if tot == 0 else ("testing" if tot < min_matches else "tested")
+                    tc["existing_subdeck"] = {
+                        "name": best["name"],
+                        "version": best["version"],
+                        "wins": wins,
+                        "losses": losses,
+                        "total": tot,
+                        "winrate": wr,
+                        "min_matches": min_matches,
+                        "status": status,
+                    }
+        new_tiers.append(tc)
+    out["tiers"] = new_tiers
+    return out

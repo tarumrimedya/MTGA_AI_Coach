@@ -167,6 +167,9 @@ def _build_context_snapshot(
         ]
         if ver_parts:
             lines.append("Surum Performansi (A/B): " + " | ".join(ver_parts))
+    evo_txt = db.format_family_evolution_prompt(db.build_family_evolution(deck_family))
+    if evo_txt:
+        lines.append("\n" + evo_txt)
 
     cross = db.get_latest_cross_insight(deck_name=f"{deck_family} (Tum Surumler)")
     if not cross:

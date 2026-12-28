@@ -4,8 +4,10 @@ import json
 import re
 import sqlite3
 import time
+from collections import Counter
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from typing import Any
 from zoneinfo import ZoneInfo
 
 from app import paths
@@ -535,14 +537,14 @@ def save_deck_recommendation(
     }
 
 
-def get_latest_deck_recommendation(deck_name: str) -> dict | None:
+def get_latest_deck_recommendation(deck_name: str, strict: bool = False) -> dict | None:
     with get_conn() as conn:
         row = conn.execute(
             "SELECT id, deck_name, format_name, model, recommendation_json, created_at "
             "FROM deck_recommendations WHERE deck_name = ? ORDER BY id DESC LIMIT 1",
             (deck_name,),
         ).fetchone()
-        if not row:
+        if not row and not strict:
             target_fam, _ = split_deck_family(deck_name)
             all_rows = conn.execute(
                 "SELECT id, deck_name, format_name, model, recommendation_json, created_at "
@@ -563,6 +565,93 @@ def get_latest_deck_recommendation(deck_name: str) -> dict | None:
         "created_at": row["created_at"],
         **json.loads(row["recommendation_json"]),
     }
+
+
+def list_deck_versions_with_rec_status(deck_family: str | None) -> list[dict]:
+    """Ayni deste ailesindeki tum surumleri (Orijinal once) ve her birinin kendi onerisi olup olmadigini dondurur."""
+    fam = (deck_family or "").strip()
+    if not fam:
+        return []
+    with get_conn() as conn:
+        match_rows = conn.execute(
+            "SELECT deck_name, winner, start_time FROM matches ORDER BY start_time ASC, id ASC"
+        ).fetchall()
+        snap_rows = conn.execute(
+            "SELECT deck_name, deck_version FROM deck_snapshots WHERE deck_family = ?",
+            (fam,),
+        ).fetchall()
+        rec_rows = conn.execute(
+            "SELECT deck_name, MAX(created_at) AS rec_created_at FROM deck_recommendations GROUP BY deck_name"
+        ).fetchall()
+
+    rec_map = {r["deck_name"]: r["rec_created_at"] for r in rec_rows if r["deck_name"]}
+    entries: dict[str, dict] = {}
+    order_seen: list[str] = []
+
+    for r in match_rows:
+        dn = (r["deck_name"] or "").strip()
+        if not dn:
+            continue
+        r_fam, r_ver = split_deck_family(dn)
+        if r_fam != fam:
+            continue
+        if dn not in entries:
+            entries[dn] = {
+                "name": dn,
+                "version": r_ver,
+                "is_base": r_ver == "Orijinal",
+                "wins": 0,
+                "losses": 0,
+                "total": 0,
+            }
+            order_seen.append(dn)
+        entries[dn]["total"] += 1
+        if r["winner"] == "SEN":
+            entries[dn]["wins"] += 1
+        elif r["winner"] == "RAKIP":
+            entries[dn]["losses"] += 1
+
+    for sr in snap_rows:
+        dn = (sr["deck_name"] or "").strip()
+        if not dn or dn in entries:
+            continue
+        r_fam, r_ver = split_deck_family(dn)
+        if r_fam != fam:
+            continue
+        entries[dn] = {
+            "name": dn,
+            "version": r_ver,
+            "is_base": r_ver == "Orijinal",
+            "wins": 0,
+            "losses": 0,
+            "total": 0,
+        }
+        order_seen.append(dn)
+
+    if not entries:
+        return []
+
+    base_name = next((dn for dn in order_seen if entries[dn]["is_base"]), order_seen[0])
+    ordered = [base_name] + [dn for dn in order_seen if dn != base_name]
+    out: list[dict] = []
+    for dn in ordered:
+        e = entries[dn]
+        decided = e["wins"] + e["losses"]
+        wr = round((e["wins"] / decided) * 100) if decided > 0 else None
+        out.append(
+            {
+                "name": dn,
+                "version": e["version"],
+                "is_base": dn == base_name,
+                "wins": e["wins"],
+                "losses": e["losses"],
+                "total": e["total"],
+                "winrate": wr,
+                "has_rec": dn in rec_map,
+                "rec_created_at": rec_map.get(dn),
+            }
+        )
+    return out
 
 
 def get_summary_stats() -> dict:
@@ -1025,3 +1114,310 @@ def get_api_usage_counts(pt_day: str, rpm_window_sec: float = 60.0) -> dict[str,
         if rr["model"] in out:
             out[rr["model"]]["rpm_used"] = int(rr["rpm_used"] or 0)
     return out
+
+
+def _norm_card_key(name: str | None) -> str:
+    return re.sub(r"\s+", " ", (name or "").replace("///", "//")).strip().lower()
+
+
+def _card_matches_name(candidate: str | None, target_low: str) -> bool:
+    cand_low = _norm_card_key(candidate)
+    if not cand_low or not target_low:
+        return False
+    if cand_low == target_low:
+        return True
+    t_front = target_low.split("//", 1)[0].strip()
+    c_front = cand_low.split("//", 1)[0].strip()
+    return bool(t_front and c_front and t_front == c_front)
+
+
+def _deck_list_to_counter(deck_list: list[dict]) -> tuple[Counter[str], dict[str, str]]:
+    qty_map: Counter[str] = Counter()
+    display_map: dict[str, str] = {}
+    for entry in deck_list or []:
+        if not isinstance(entry, dict):
+            continue
+        nm = (entry.get("name") or "").strip()
+        qty = int(entry.get("qty") or 0)
+        if not nm or qty <= 0:
+            continue
+        k = _norm_card_key(nm)
+        qty_map[k] += qty
+        display_map.setdefault(k, nm)
+    return qty_map, display_map
+
+
+def build_family_evolution(deck_family: str | None) -> dict[str, Any] | None:
+    """Ayni deste ailesindeki 2+ oynanmis surum icin deterministik A/B kart farki,
+    WR/mana/tur kiyaslamasi ve eklenen kartlarin gercek mac ici kullanim istatistiklerini uretir.
+    """
+    fam = (deck_family or "").strip()
+    if not fam:
+        return None
+
+    with get_conn() as conn:
+        match_rows = conn.execute(
+            """
+            SELECT id, start_time, deck_name, winner, turns, stats_json,
+                   deck_list_json, opening_hand_json, hands_by_turn_json, events_json
+            FROM matches
+            ORDER BY start_time ASC, id ASC
+            """
+        ).fetchall()
+        snap_rows = conn.execute(
+            "SELECT deck_name, deck_list_json FROM deck_snapshots WHERE deck_family = ?",
+            (fam,),
+        ).fetchall()
+
+    snap_lists: dict[str, list[dict]] = {}
+    for sr in snap_rows:
+        dn = (sr["deck_name"] or "").strip()
+        if not dn:
+            continue
+        try:
+            dl = json.loads(sr["deck_list_json"] or "[]")
+            if isinstance(dl, list) and dl:
+                snap_lists[dn] = dl
+        except Exception:
+            continue
+
+    by_deck: dict[str, dict[str, Any]] = {}
+    order_seen: list[str] = []
+    for r in match_rows:
+        dn = (r["deck_name"] or "").strip()
+        if not dn:
+            continue
+        r_fam, r_ver = split_deck_family(dn)
+        if r_fam != fam:
+            continue
+        if dn not in by_deck:
+            by_deck[dn] = {
+                "name": dn,
+                "version": r_ver,
+                "matches": [],
+                "deck_list": [],
+            }
+            order_seen.append(dn)
+        by_deck[dn]["matches"].append(r)
+        try:
+            dl = json.loads(r["deck_list_json"] or "[]")
+            if isinstance(dl, list) and dl:
+                by_deck[dn]["deck_list"] = dl
+        except Exception:
+            pass
+
+    if len(by_deck) < 2:
+        return None
+
+    for dn, item in by_deck.items():
+        if not item["deck_list"] and dn in snap_lists:
+            item["deck_list"] = snap_lists[dn]
+
+    # Ana surum secimi: 'Orijinal' olan, yoksa ilk oynanan surum
+    base_name = next(
+        (dn for dn in order_seen if by_deck[dn]["version"] == "Orijinal"),
+        order_seen[0],
+    )
+    ordered_names = [base_name] + [dn for dn in order_seen if dn != base_name]
+    base_qty, base_disp = _deck_list_to_counter(by_deck[base_name]["deck_list"])
+
+    versions_out: list[dict[str, Any]] = []
+    base_wr: int | None = None
+
+    for dn in ordered_names:
+        item = by_deck[dn]
+        m_list = item["matches"]
+        wins = sum(1 for r in m_list if r["winner"] == "SEN")
+        losses = sum(1 for r in m_list if r["winner"] == "RAKIP")
+        decided = wins + losses
+        total = len(m_list)
+        wr = round((wins / decided) * 100) if decided > 0 else None
+        turns_vals = [int(r["turns"]) for r in m_list if r["turns"]]
+        avg_turns = round(sum(turns_vals) / len(turns_vals), 1) if turns_vals else 0.0
+        floods = screws = balanced = 0
+        for r in m_list:
+            st = json.loads(r["stats_json"] or "{}")
+            ms = st.get("mana_status")
+            if ms == "flood":
+                floods += 1
+            elif ms == "screw":
+                screws += 1
+            elif ms == "balanced":
+                balanced += 1
+
+        if total < 3:
+            confidence = "erken"
+        elif total < 5:
+            confidence = "orta"
+        else:
+            confidence = "guclu"
+
+        cur_qty, cur_disp = _deck_list_to_counter(item["deck_list"])
+        is_base = dn == base_name
+        if is_base:
+            base_wr = wr
+
+        removed: list[dict[str, Any]] = []
+        added: list[dict[str, Any]] = []
+        added_card_usage: list[dict[str, Any]] = []
+        wr_delta: int | None = None
+
+        if not is_base:
+            if wr is not None and base_wr is not None:
+                wr_delta = wr - base_wr
+            if base_qty and cur_qty:
+                all_keys = sorted(set(base_qty.keys()) | set(cur_qty.keys()))
+                for k in all_keys:
+                    bq = base_qty.get(k, 0)
+                    nq = cur_qty.get(k, 0)
+                    if bq == nq:
+                        continue
+                    disp = cur_disp.get(k) or base_disp.get(k) or k
+                    if bq > nq:
+                        removed.append({"name": disp, "qty": bq - nq, "base_qty": bq, "new_qty": nq})
+                    else:
+                        added.append({"name": disp, "qty": nq - bq, "base_qty": bq, "new_qty": nq})
+
+            # Eklenen kartlarin bu surumdeki gercek mac ici kullanimini deterministik olc
+            if added:
+                parsed_matches: list[dict[str, Any]] = []
+                for r in m_list:
+                    try:
+                        oh = json.loads(r["opening_hand_json"] or "[]")
+                    except Exception:
+                        oh = []
+                    try:
+                        hbt = json.loads(r["hands_by_turn_json"] or "{}")
+                    except Exception:
+                        hbt = {}
+                    try:
+                        evs = json.loads(r["events_json"] or "[]")
+                    except Exception:
+                        evs = []
+                    parsed_matches.append(
+                        {"id": r["id"], "winner": r["winner"], "oh": oh, "hbt": hbt, "evs": evs}
+                    )
+
+                for add_item in added:
+                    cname = add_item["name"]
+                    t_low = _norm_card_key(cname)
+                    seen_matches = 0
+                    cast_count = 0
+                    wins_when_seen = 0
+                    total_when_seen = 0
+                    sample_turns: list[str] = []
+
+                    for pm in parsed_matches:
+                        saw = any(_card_matches_name(x, t_low) for x in (pm["oh"] or []))
+                        if not saw and isinstance(pm["hbt"], dict):
+                            for cards_t in pm["hbt"].values():
+                                if any(_card_matches_name(x, t_low) for x in (cards_t or [])):
+                                    saw = True
+                                    break
+                        cast_turns_here: list[int] = []
+                        prev_cast_key: tuple | None = None
+                        for ev in pm["evs"] or []:
+                            if not isinstance(ev, dict):
+                                continue
+                            if ev.get("player") != "SEN":
+                                continue
+                            if _card_matches_name(ev.get("card"), t_low):
+                                saw = True
+                                ev_kind = ev.get("kind")
+                                if ev_kind in ("CastSpell", "Cast", "Play", "PlayLand"):
+                                    t_num = ev.get("turn")
+                                    cast_key = (t_num, ev.get("phase"), _norm_card_key(ev.get("card")))
+                                    if ev_kind == "CastSpell" and cast_key == prev_cast_key:
+                                        continue
+                                    prev_cast_key = cast_key
+                                    cast_count += 1
+                                    if isinstance(t_num, int):
+                                        cast_turns_here.append(t_num)
+                        if saw:
+                            seen_matches += 1
+                            if pm["winner"] in ("SEN", "RAKIP"):
+                                total_when_seen += 1
+                                if pm["winner"] == "SEN":
+                                    wins_when_seen += 1
+                        for t_num in cast_turns_here:
+                            if len(sample_turns) >= 4:
+                                break
+                            tag = f"#{pm['id']} T{t_num}"
+                            if tag not in sample_turns:
+                                sample_turns.append(tag)
+
+                    added_card_usage.append(
+                        {
+                            "name": cname,
+                            "qty_added": add_item["qty"],
+                            "seen_matches": seen_matches,
+                            "total_matches": total,
+                            "cast_count": cast_count,
+                            "wins_when_seen": wins_when_seen,
+                            "total_when_seen": total_when_seen,
+                            "sample_turns": sample_turns,
+                        }
+                    )
+
+        versions_out.append(
+            {
+                "name": dn,
+                "version": item["version"],
+                "is_base": is_base,
+                "total": total,
+                "wins": wins,
+                "losses": losses,
+                "winrate": wr,
+                "wr_delta": wr_delta,
+                "avg_turns": avg_turns,
+                "floods": floods,
+                "screws": screws,
+                "balanced": balanced,
+                "total_cards": sum(cur_qty.values()),
+                "confidence": confidence,
+                "removed": removed,
+                "added": added,
+                "added_card_usage": added_card_usage,
+            }
+        )
+
+    return {
+        "deck_family": fam,
+        "base_name": base_name,
+        "versions": versions_out,
+    }
+
+
+def format_family_evolution_prompt(evo: dict[str, Any] | None) -> str:
+    """build_family_evolution ciktisini AI prompt'lari icin kompakt metne cevirir."""
+    if not evo or len(evo.get("versions") or []) < 2:
+        return ""
+    lines = [f"=== SURUM EVRIMI VE DEGISIKLIK ETKISI (A/B) — {evo['deck_family']} ==="]
+    for v in evo["versions"]:
+        role = "ANA" if v["is_base"] else "ALT"
+        wr_str = f"%{v['winrate']}" if v["winrate"] is not None else "-"
+        delta_str = ""
+        if v.get("wr_delta") is not None:
+            d = v["wr_delta"]
+            delta_str = f" ({'+' if d >= 0 else ''}{d}% ana surume gore)"
+        lines.append(
+            f"- [{role}] {v['name']} ({v['version']}): {v['wins']}G/{v['losses']}M ({wr_str}){delta_str} | "
+            f"{v['total']} mac [guven:{v['confidence']}] | {v['total_cards']} kart | "
+            f"Ort.{v['avg_turns']} tur | Flood:{v['floods']} / Screw:{v['screws']}"
+        )
+        if not v["is_base"]:
+            cuts_s = ", ".join(f"-{c['qty']} {c['name']}" for c in (v.get("removed") or [])) or "yok"
+            adds_s = ", ".join(f"+{a['qty']} {a['name']}" for a in (v.get("added") or [])) or "yok"
+            lines.append(f"    Kart Farki: Cikarilan [{cuts_s}] -> Eklenen [{adds_s}]")
+            for u in v.get("added_card_usage") or []:
+                st_str = f" (ornek: {', '.join(u['sample_turns'])})" if u.get("sample_turns") else ""
+                wr_seen = (
+                    f", gorulunce {u['wins_when_seen']}G/{u['total_when_seen'] - u['wins_when_seen']}M"
+                    if u.get("total_when_seen")
+                    else ""
+                )
+                lines.append(
+                    f"    Kullanim: {u['name']} (+{u['qty_added']}): {u['seen_matches']}/{u['total_matches']} macta goruldu, "
+                    f"{u['cast_count']}x oynandi{wr_seen}{st_str}"
+                )
+    return "\n".join(lines)

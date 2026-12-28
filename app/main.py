@@ -661,8 +661,14 @@ async def get_inventory(force: bool = False):
 
 
 @app.get("/api/decks/recommendations/latest")
-def get_latest_deck_rec(deck_name: str):
-    return {"recommendation": db.get_latest_deck_recommendation(deck_name)}
+def get_latest_deck_rec(deck_name: str, strict: bool = False):
+    rec = db.get_latest_deck_recommendation(deck_name, strict=strict)
+    rec = deck_advisor.annotate_recommendation_with_subdecks(rec)
+    fam, _ = db.split_deck_family(deck_name)
+    return {
+        "recommendation": rec,
+        "family_versions": db.list_deck_versions_with_rec_status(fam),
+    }
 
 
 @app.post("/api/decks/recommendations")
@@ -671,9 +677,10 @@ async def create_deck_rec(payload: DeckRecommendPayload):
     if not dn:
         raise HTTPException(status_code=400, detail="Deste adi bos olamaz.")
     try:
-        return await asyncio.to_thread(
+        rec = await asyncio.to_thread(
             deck_advisor.generate_deck_recommendations, dn, payload.format_name.strip() or "Standard"
         )
+        return deck_advisor.annotate_recommendation_with_subdecks(rec)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except Exception as exc:

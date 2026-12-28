@@ -4,6 +4,8 @@ const state = {
   families: [],
   selectedId: null,
   selectedDeckFamily: null,
+  selectedRecDeck: null,
+  recFamilyVersions: [],
   overviewCtx: { family: null, crossTarget: null, concreteDeck: null },
   chatAbort: { coaching: null, deckbuilder: null },
   chatBusy: { coaching: false, deckbuilder: false },
@@ -81,7 +83,27 @@ function showToast(msg, ms = 3200) {
   showToast._t = setTimeout(() => el.classList.add("hidden"), ms);
 }
 
-async function api(url, opts = {}) {
+async function refreshAppToken() {
+  try {
+    const res = await fetch("/", { cache: "no-store" });
+    if (!res.ok) return false;
+    const html = await res.text();
+    const m = html.match(/<meta\s+name="app-token"\s+content="([^"]+)"/i);
+    if (!m) return false;
+    let meta = document.querySelector('meta[name="app-token"]');
+    if (!meta) {
+      meta = document.createElement("meta");
+      meta.setAttribute("name", "app-token");
+      document.head.appendChild(meta);
+    }
+    meta.setAttribute("content", m[1]);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function api(url, opts = {}, _retriedToken = false) {
   const headers = { "Content-Type": "application/json", "X-App-Token": getAppToken(), ...(opts.headers || {}) };
   const res = await fetch(url, {
     ...opts,
@@ -89,7 +111,12 @@ async function api(url, opts = {}) {
   });
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
-    throw new Error(data.detail || data.error || `HTTP ${res.status}`);
+    const msg = data.detail || data.error || `HTTP ${res.status}`;
+    if (res.status === 403 && !_retriedToken && String(msg).toLowerCase().includes("oturum belirteci")) {
+      const ok = await refreshAppToken();
+      if (ok) return api(url, opts, true);
+    }
+    throw new Error(msg);
   }
   return data;
 }
@@ -832,6 +859,8 @@ async function selectDeckOverview(family, crossTarget, concreteDeck) {
     });
   }
   state.selectedDeckFamily = family;
+  state.selectedRecDeck = concreteDeck;
+  state.recFamilyVersions = [];
   state.selectedId = null;
   state.overviewCtx = { family, crossTarget, concreteDeck };
   state.lastOverviewArgs = { family, crossTarget, concreteDeck };
@@ -898,12 +927,13 @@ async function selectDeckOverview(family, crossTarget, concreteDeck) {
   try {
     const [insRes, recRes, treeRes, knownRes] = await Promise.all([
       api(`/api/insights/cross/latest${cross_label ? `?deck_name=${encodeURIComponent(cross_label)}` : ""}`).catch(() => ({ insight: null })),
-      api(`/api/decks/recommendations/latest?deck_name=${encodeURIComponent(concreteDeck)}`).catch(() => ({ recommendation: null })),
+      api(`/api/decks/recommendations/latest?deck_name=${encodeURIComponent(concreteDeck)}&strict=true`).catch(() => ({ recommendation: null, family_versions: [] })),
       api(`/api/decks/family-tree?deck_family=${encodeURIComponent(family)}`).catch(() => ({ versions: [] })),
       api(`/api/decks/known-cards?deck_family=${encodeURIComponent(family)}`).catch(() => ({ cards: [] })),
     ]);
     if (loadTok !== state.chatLoadToken) return;
 
+    state.recFamilyVersions = recRes.family_versions || [];
     const extraNames = [...(knownRes.cards || [])];
     for (const v of treeRes.versions || []) {
       for (const c of v.cards || []) extraNames.push(c.name);
@@ -917,7 +947,7 @@ async function selectDeckOverview(family, crossTarget, concreteDeck) {
 
     renderDeckTrendChart($("ovTrendCard"), items);
     renderCrossInsightInto($("ovSummaryContent"), insRes.insight, cross_label, items);
-    renderDeckRecommendationInto($("ovRecsContent"), recRes.recommendation, concreteDeck, items);
+    renderDeckRecommendationInto($("ovRecsContent"), recRes.recommendation, concreteDeck, items, state.recFamilyVersions);
     renderDeckFamilyView($("ovCardsContent"), treeRes, concreteDeck);
     await Promise.all([
       loadDeckChat(family, "coaching", loadTok),
@@ -1784,6 +1814,128 @@ function renderDeckFamilyView(container, tree, initialActiveName = "") {
   });
 }
 
+function renderAbEvalCardHtml(ins) {
+  const ve = ins.version_evaluation;
+  const vm = ins.version_metrics;
+  if (!ve && (!vm || !(vm.versions || []).length)) return "";
+
+  const verdictMeta = {
+    koru: { cls: "badge-win", text: "✓ Değişikliği Koru" },
+    test_devam: { cls: "badge-blue", text: "🧪 Teste Devam" },
+    geri_al: { cls: "badge-loss", text: "↩ Geri Al" },
+    karma: { cls: "badge-warn", text: "⚖ Karma Etki" },
+  };
+  const confMeta = {
+    erken: { cls: "badge-warn", text: "Erken Sinyal" },
+    orta: { cls: "badge-blue", text: "Orta Örneklem" },
+    guclu: { cls: "badge-win", text: "Güçlü Örneklem" },
+  };
+
+  const vBadge = ve?.verdict && verdictMeta[ve.verdict]
+    ? `<span class="badge ${verdictMeta[ve.verdict].cls}">${verdictMeta[ve.verdict].text}</span>`
+    : "";
+  const cKey = ve?.confidence || (() => {
+    const alts = (vm?.versions || []).filter((x) => !x.is_base);
+    return alts.length ? alts[alts.length - 1].confidence : "";
+  })();
+  const cBadge = cKey && confMeta[cKey]
+    ? `<span class="badge ${confMeta[cKey].cls}">${confMeta[cKey].text}</span>`
+    : "";
+
+  const versionsHtml = (vm?.versions || [])
+    .map((v) => {
+      const wrTxt = v.winrate !== null && v.winrate !== undefined ? `%${v.winrate}` : "-";
+      const deltaHtml =
+        !v.is_base && v.wr_delta !== null && v.wr_delta !== undefined
+          ? `<span class="badge ${v.wr_delta > 0 ? "badge-win" : v.wr_delta < 0 ? "badge-loss" : "badge-neutral"}">${
+              v.wr_delta > 0 ? "+" : ""
+            }${v.wr_delta}%</span>`
+          : "";
+      const roleCls = v.is_base ? "badge-gold" : "badge-blue";
+      const cutsChips = (v.removed || [])
+        .map(
+          (c) =>
+            `<span class="ab-diff-chip cut card-ref" data-card-preview="${escapeHtml(c.name)}">-${c.qty} ${escapeHtml(
+              c.name
+            )}</span>`
+        )
+        .join("");
+      const addsChips = (v.added || [])
+        .map(
+          (a) =>
+            `<span class="ab-diff-chip add card-ref" data-card-preview="${escapeHtml(a.name)}">+${a.qty} ${escapeHtml(
+              a.name
+            )}</span>`
+        )
+        .join("");
+      const diffHtml =
+        !v.is_base && (cutsChips || addsChips)
+          ? `<div class="ab-diff-row">${cutsChips}${addsChips}</div>`
+          : "";
+      const usageHtml = (v.added_card_usage || []).length
+        ? `<div class="ab-usage-list">${(v.added_card_usage || [])
+            .map((u) => {
+              const turnNote = (u.sample_turns || []).length ? ` (${escapeHtml(u.sample_turns.join(", "))})` : "";
+              return `<div>• <span class="card-ref" data-card-preview="${escapeHtml(u.name)}">${escapeHtml(
+                u.name
+              )}</span>: ${u.seen_matches}/${u.total_matches} maçta görüldü, ${u.cast_count}x oynandı${turnNote}</div>`;
+            })
+            .join("")}</div>`
+        : "";
+      return `
+        <div class="ab-ver-row ${v.is_base ? "is-base" : ""}">
+          <div class="ab-ver-top">
+            <span style="display:inline-flex;align-items:center;gap:6px;flex-wrap:wrap">
+              <span class="badge ${roleCls}">${escapeHtml(v.is_base ? "ANA" : v.version)}</span>
+              <strong style="font-size:0.86rem">${escapeHtml(v.name)}</strong>
+            </span>
+            <span style="display:inline-flex;align-items:center;gap:5px">
+              <strong>${v.wins}G/${v.losses}M (${wrTxt})</strong>
+              ${deltaHtml}
+            </span>
+          </div>
+          <div class="ab-ver-stats">
+            <span>${v.total_cards || "?"} kart</span>
+            <span>• Ort. ${v.avg_turns} tur</span>
+            <span>• Flood: ${v.floods} / Screw: ${v.screws}</span>
+          </div>
+          ${diffHtml}
+          ${usageHtml}
+        </div>
+      `;
+    })
+    .join("");
+
+  const workedList = (ve?.worked || []).length
+    ? `<div class="ab-list-box worked"><h5>İşe Yarayanlar</h5><ul>${(ve.worked || [])
+        .map((w) => `<li>${richText(w)}</li>`)
+        .join("")}</ul></div>`
+    : "";
+  const concernsList = (ve?.concerns || []).length
+    ? `<div class="ab-list-box concerns"><h5>Dikkat / Eksikler</h5><ul>${(ve.concerns || [])
+        .map((c) => `<li>${richText(c)}</li>`)
+        .join("")}</ul></div>`
+    : "";
+  const listsHtml = workedList || concernsList ? `<div class="ab-lists">${workedList}${concernsList}</div>` : "";
+  const headlineHtml = ve?.headline ? `<p class="ab-eval-headline">${richText(ve.headline)}</p>` : "";
+  const nextStepHtml = ve?.next_step
+    ? `<div class="ab-next-step"><strong>Sonraki Adım:</strong> ${richText(ve.next_step)}</div>`
+    : "";
+
+  return `
+    <div class="ab-eval-card">
+      <div class="ab-eval-head">
+        <div class="card-kicker" style="color:var(--blue);margin:0">🧪 SÜRÜM DEĞİŞİKLİK ETKİSİ (A/B)</div>
+        <div class="ab-eval-badges">${vBadge}${cBadge}</div>
+      </div>
+      ${headlineHtml}
+      ${versionsHtml ? `<div class="ab-ver-grid">${versionsHtml}</div>` : ""}
+      ${listsHtml}
+      ${nextStepHtml}
+    </div>
+  `;
+}
+
 function renderCrossInsightInto(el, ins, selectedDeck = "", familyMatches = null) {
   if (!ins) {
     const scopeLabel = selectedDeck ? `<strong>${escapeHtml(selectedDeck)}</strong> destesi` : "tüm desteler";
@@ -1806,6 +1958,7 @@ function renderCrossInsightInto(el, ins, selectedDeck = "", familyMatches = null
   }
   const deckBadge = ins.deck_name ? `${escapeHtml(ins.deck_name)} • ` : "Tüm Desteler • ";
   const fbInsBadge = renderFallbackModelBadge(ins.model, state.strategyModel);
+  const abCardHtml = renderAbEvalCardHtml(ins);
   el.innerHTML = `
     ${staleBanner}
     <div class="takeaway-card">
@@ -1813,6 +1966,7 @@ function renderCrossInsightInto(el, ins, selectedDeck = "", familyMatches = null
       <p style="font-size:1.05rem;font-weight:700">${richText(ins.one_recommendation)}</p>
       <p style="margin-top:8px;color:#c9d5e3">${richText(ins.why_it_matters)}</p>
     </div>
+    ${abCardHtml}
     <div class="panel-card">
       <h4>Tekrarlayan Kalıplar</h4>
       <div class="reason-list">
@@ -2323,24 +2477,89 @@ function bindForceRecButton(container, deckName) {
   });
 }
 
-function renderDeckRecommendationInto(el, rec, deckName, familyMatches = null) {
+function renderRecVersionBarHtml(deckName, familyVersions) {
+  if (!Array.isArray(familyVersions) || familyVersions.length <= 1) return "";
+  const pills = familyVersions
+    .map((v) => {
+      const label = v.is_base ? "Ana Deste" : v.version;
+      const isAct = v.name === deckName;
+      const star = v.has_rec ? " ✦" : "";
+      const games = `${v.total}m`;
+      const title = v.has_rec
+        ? `${v.name} — kayıtlı öneri var (${v.wins}G/${v.losses}M)`
+        : `${v.name} — henüz kendi önerisi yok (${v.wins}G/${v.losses}M)`;
+      return `<button type="button" class="rec-ver-pill ${isAct ? "active" : ""} ${v.has_rec ? "has-rec" : ""}" data-rec-ver="${escapeHtml(
+        v.name
+      )}" title="${escapeHtml(title)}">${escapeHtml(label)} <span class="rec-ver-meta">(${games}${star})</span></button>`;
+    })
+    .join("");
+  return `<div class="rec-version-bar"><span class="rec-ver-label">Öneri Sürümü:</span>${pills}</div>`;
+}
+
+function bindRecVersionBar(container) {
+  container.querySelectorAll("[data-rec-ver]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const target = btn.dataset.recVer;
+      if (!target) return;
+      state.selectedRecDeck = target;
+      loadLatestDeckRec(target);
+    });
+  });
+  container.querySelectorAll("[data-jump-subdeck]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const targetName = btn.dataset.jumpSubdeck;
+      const cardsTabBtn = document.querySelector('#ovTabs .tab[data-ovtab="cards"]');
+      if (cardsTabBtn) cardsTabBtn.click();
+      setTimeout(() => {
+        const box = Array.from(document.querySelectorAll("#ovCardsContent .mtga-deck-box")).find(
+          (b) => b.dataset.boxName === targetName
+        );
+        if (box) {
+          box.click();
+          box.scrollIntoView({ behavior: "smooth", block: "nearest" });
+        }
+      }, 40);
+    });
+  });
+}
+
+function renderDeckRecommendationInto(el, rec, deckName, familyMatches = null, familyVersions = null) {
+  const vers = Array.isArray(familyVersions) ? familyVersions : state.recFamilyVersions || [];
   const versionCount = deckName
     ? (state.matches || []).filter((m) => m.deck_name === deckName).length
     : 0;
   const minM = state.minMatchesForRec ?? 5;
+  const verBarHtml = renderRecVersionBarHtml(deckName, vers);
+  const curVerObj = vers.find((v) => v.name === deckName);
+  const verLabel = curVerObj ? (curVerObj.is_base ? "Ana Deste" : curVerObj.version) : deckName;
 
   if (!rec) {
+    const otherWithRec = vers
+      .filter((v) => v.name !== deckName && v.has_rec)
+      .sort((a, b) => (b.rec_created_at || "").localeCompare(a.rec_created_at || ""))[0];
+    const jumpOtherBtn = otherWithRec
+      ? `<button type="button" class="btn btn-secondary btn-xs" data-rec-ver="${escapeHtml(
+          otherWithRec.name
+        )}">👁 ${escapeHtml(otherWithRec.is_base ? "Ana Deste" : otherWithRec.version)} Önerisini Gör</button>`
+      : "";
+
     if (deckName && minM > 0 && versionCount < minM) {
-      el.innerHTML = `<div class="coach-placeholder">
-        <div>🔒 Kart önerisi henüz kilitli: <strong>${escapeHtml(deckName)}</strong> sürümüyle şu ana kadar <strong>${versionCount}/${minM} maç</strong> oynandı. Kısır döngüyü önlemek için en az ${minM} maç tamamlandığında otomatik üretilir (Ayarlar'dan değiştirilebilir).</div>
-        <button class="btn btn-gold btn-xs force-rec-btn" style="margin-top:10px">✦ Sınırı Aşıp Yine de Kart Önerisi Üret</button>
+      el.innerHTML = `${verBarHtml}<div class="coach-placeholder">
+        <div>🧪 <strong>${escapeHtml(verLabel)}</strong> sürümü şu an test aşamasında (<strong>${versionCount}/${minM} maç</strong>). Ana deste ve önceki sürümlerin önerilerini karıştırmamak için bu sürümün kendi önerisi ${minM} maçta üretilir.</div>
+        <div style="margin-top:10px;display:flex;gap:8px;flex-wrap:wrap;justify-content:center">
+          ${jumpOtherBtn}
+          <button type="button" class="btn btn-gold btn-xs force-rec-btn">✦ Sınırı Aşıp ${escapeHtml(verLabel)} İçin Üret</button>
+        </div>
       </div>`;
+      bindRecVersionBar(el);
       bindForceRecButton(el, deckName);
       return;
     }
-    el.innerHTML = `<div class="coach-placeholder"><strong>${escapeHtml(
-      deckName || "Seçili deste"
-    )}</strong> için henüz kart önerisi üretilmedi. <strong>✦ Tam Raporu Çalıştır</strong> butonuna bas.</div>`;
+    el.innerHTML = `${verBarHtml}<div class="coach-placeholder">
+      <div><strong>${escapeHtml(deckName || "Seçili deste")}</strong> için henüz kendi kart önerisi üretilmedi. <strong>✦ Tam Raporu Çalıştır</strong> butonuna bas.</div>
+      ${jumpOtherBtn ? `<div style="margin-top:10px">${jumpOtherBtn}</div>` : ""}
+    </div>`;
+    bindRecVersionBar(el);
     return;
   }
 
@@ -2377,6 +2596,23 @@ function renderDeckRecommendationInto(el, rec, deckName, familyMatches = null) {
   const tiersHtml = (rec.tiers || [])
     .map((t, idx) => {
       const cls = t.tier === "zero_wc" ? "tier-zero" : t.tier === "budget" ? "tier-budget" : "tier-full";
+      const sub = t.existing_subdeck;
+      const hasSubCls = sub ? "has-existing-subdeck" : "";
+      let existingBannerHtml = "";
+      if (sub) {
+        const subWr = sub.winrate !== null && sub.winrate !== undefined ? `%${sub.winrate}` : "-";
+        const bannerText =
+          sub.status === "testing"
+            ? `🧪 <span>Bu öneriyi içeren alt deste zaten mevcut: <strong>${escapeHtml(sub.name)}</strong> (${sub.wins}G/${sub.losses}M • ${subWr} • ${sub.total}/${sub.min_matches} maç) — <strong>Bu alt desteyi test etmeye devam et!</strong></span>`
+            : sub.status === "not_played"
+            ? `📦 <span>Bu öneri zaten kurulu: <strong>${escapeHtml(sub.name)}</strong> (0 maç) — Yeni kopya oluşturma, bu alt desteyle maç oyna!</span>`
+            : `✓ <span>Bu öneri zaten test edildi: <strong>${escapeHtml(sub.name)}</strong> (${sub.wins}G/${sub.losses}M • ${subWr} • ${sub.total} maç)</span>`;
+        existingBannerHtml = `<div class="tier-existing-banner status-${escapeHtml(sub.status)}">
+          <div class="tier-existing-text">${bannerText}</div>
+          <button type="button" class="btn btn-secondary btn-xs" data-jump-subdeck="${escapeHtml(sub.name)}">📜 Alt Desteyi Gör</button>
+        </div>`;
+      }
+
       const okBadge = t.affordable
         ? '<span class="badge badge-win">Bütçeye Uygun</span>'
         : '<span class="badge badge-loss">Yetersiz Wildcard</span>';
@@ -2442,9 +2678,11 @@ function renderDeckRecommendationInto(el, rec, deckName, familyMatches = null) {
       const wrNote = t.winrate_rationale
         ? `<div class="muted" style="font-size:0.8rem">📈 <strong>Etki tahmini:</strong> ${richText(t.winrate_rationale)} <em>(AI tahmini — gerçek ölçüm için yeni listeyle maç oyna)</em></div>`
         : "";
+      const copyBtnLabel = sub ? "📋 Yine de Kopyala" : "📋 Arena Import Kopyala";
 
       return `
-        <div class="tier-card ${cls}">
+        <div class="tier-card ${cls} ${hasSubCls}">
+          ${existingBannerHtml}
           <div class="tier-head">
             <div>
               <div class="tier-title">${escapeHtml(t.title)}</div>
@@ -2456,7 +2694,7 @@ function renderDeckRecommendationInto(el, rec, deckName, familyMatches = null) {
               ${countBadge}
               <span class="badge badge-gold">${escapeHtml(wcCostSummary(t.wildcard_cost))}</span>
               ${okBadge}
-              <button class="btn btn-secondary btn-xs copy-import-btn" data-tier-idx="${idx}">📋 Arena Import Kopyala</button>
+              <button class="btn btn-secondary btn-xs copy-import-btn" data-tier-idx="${idx}">${copyBtnLabel}</button>
             </div>
           </div>
           ${wrNote}
@@ -2470,16 +2708,24 @@ function renderDeckRecommendationInto(el, rec, deckName, familyMatches = null) {
     })
     .join("");
 
+  const recVerObj = vers.find((v) => v.name === rec.deck_name);
+  const recVerLbl = recVerObj ? (recVerObj.is_base ? "Ana Deste" : recVerObj.version) : rec.deck_name;
   const fbRecBadge = renderFallbackModelBadge(rec.model, state.strategyModel);
   el.innerHTML = `
+    ${verBarHtml}
     ${warnHtml}
     <div class="verdict-card">
-      <div class="card-kicker" style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">DESTE TEŞHİSİ (${escapeHtml(rec.deck_name)} • ${escapeHtml(rec.format_name || "Standard")} • ${escapeHtml(rec.model)}) ${fbRecBadge}</div>
+      <div class="card-kicker" style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+        <span class="badge ${recVerObj?.is_base ? "badge-gold" : "badge-blue"}">🎯 Hedef Sürüm: ${escapeHtml(recVerLbl)}</span>
+        DESTE TEŞHİSİ (${escapeHtml(rec.deck_name)} • ${escapeHtml(rec.format_name || "Standard")} • ${escapeHtml(rec.model)}) ${fbRecBadge}
+      </div>
+      <div class="muted" style="font-size:0.78rem;margin:4px 0 6px">Aşağıdaki çıkarma/ekleme önerileri yalnızca <strong>${escapeHtml(rec.deck_name)}</strong> kart listesi içindir.</div>
       <p>${richText(rec.diagnosis)}</p>
     </div>
     ${tiersHtml}
   `;
 
+  bindRecVersionBar(el);
   bindForceRecButton(el, deckName);
 
   el.querySelectorAll(".copy-import-btn").forEach((btn) => {
@@ -2501,7 +2747,7 @@ function renderDeckRecommendationInto(el, rec, deckName, familyMatches = null) {
 
 function renderDeckRecommendation(rec, deckName) {
   if (state.selectedDeckFamily && $("ovRecsContent")) {
-    renderDeckRecommendationInto($("ovRecsContent"), rec, deckName);
+    renderDeckRecommendationInto($("ovRecsContent"), rec, deckName, null, state.recFamilyVersions);
   }
 }
 
@@ -2511,7 +2757,10 @@ async function loadLatestDeckRec(deckName) {
     return;
   }
   try {
-    const res = await api(`/api/decks/recommendations/latest?deck_name=${encodeURIComponent(deckName)}`);
+    const res = await api(`/api/decks/recommendations/latest?deck_name=${encodeURIComponent(deckName)}&strict=true`);
+    if (Array.isArray(res.family_versions)) {
+      state.recFamilyVersions = res.family_versions;
+    }
     renderDeckRecommendation(res.recommendation, deckName);
   } catch {
     renderDeckRecommendation(null, deckName);
@@ -3561,34 +3810,51 @@ function renderQuotaWidget(q) {
   dot.classList.add(st);
   pillText.textContent = q.pill_text || "API: -";
 
-  const modelsHtml = (q.models || [])
-    .map((m) => {
-      const roles = (m.roles || [])
-        .map((r) => `<span class="badge ${r === "Strateji" ? "badge-gold" : "badge-neutral"}">${escapeHtml(r)}</span>`)
-        .join("");
-      const cool = m.cooldown_sec > 0 ? ` • Bekleme: ${Math.ceil(m.cooldown_sec / 60)} dk` : "";
-      const errNote = m.hit_429_rpd
-        ? " • 429 günlük sınır"
-        : m.hit_503_recent
-        ? " • Son 10 dk 503"
+  function renderModelRow(m, inactive = false) {
+    const roles = (m.roles || [])
+      .map((r) => `<span class="badge ${r === "Strateji" ? "badge-gold" : "badge-neutral"}">${escapeHtml(r)}</span>`)
+      .join("");
+    const thinkChip =
+      !inactive && m.thinking_info
+        ? `<div class="quota-thinking-chip">🧠 ${escapeHtml(m.thinking_info)}</div>`
         : "";
-      return `
-        <div class="quota-model-row">
-          <div class="quota-model-top">
-            <span class="quota-model-name">${escapeHtml(m.label)} ${roles}</span>
-            <span class="muted">${m.used_today} / ${m.rpd_limit}</span>
-          </div>
-          <div class="quota-bar-track">
-            <div class="quota-bar-fill ${escapeHtml(m.state)}" style="width:${Math.max(2, m.pct)}%"></div>
-          </div>
-          <div class="quota-model-sub">
-            <span>Dakikalık (RPM): ${m.rpm_used}/${m.rpm_limit}${escapeHtml(cool)}</span>
-            <span>${m.pct}%${escapeHtml(errNote)}</span>
-          </div>
+    const cool =
+      m.cooldown_sec > 0
+        ? ` • Bekleme: ${m.cooldown_sec < 60 ? `${m.cooldown_sec} sn` : `${Math.ceil(m.cooldown_sec / 60)} dk`}`
+        : "";
+    const errParts = [];
+    if (m.rpd_429_today > 0) errParts.push(`${m.rpd_429_today}x 429 RPD`);
+    if (m.rpm_429_today > 0) errParts.push(`${m.rpm_429_today}x 429 RPM`);
+    if (m.busy_503_today > 0) errParts.push(`${m.busy_503_today}x 503`);
+    if (m.timeout_today > 0) errParts.push(`${m.timeout_today}x timeout`);
+    const errNote = errParts.length ? ` • Bugün ${errParts.join(", ")}` : "";
+    return `
+      <div class="quota-model-row ${inactive ? "is-inactive" : ""}">
+        <div class="quota-model-top">
+          <span class="quota-model-name">${escapeHtml(m.label)} ${roles}</span>
+          <span class="muted">${m.used_today} / ${m.rpd_limit}</span>
         </div>
-      `;
-    })
-    .join("");
+        ${thinkChip}
+        <div class="quota-bar-track">
+          <div class="quota-bar-fill ${escapeHtml(m.state)}" style="width:${Math.max(2, m.pct)}%"></div>
+        </div>
+        <div class="quota-model-sub">
+          <span>Dakikalık (RPM): ${m.rpm_used}/${m.rpm_limit}${escapeHtml(cool)}</span>
+          <span>${m.pct}%${escapeHtml(errNote)}</span>
+        </div>
+      </div>
+    `;
+  }
+
+  const allModels = q.models || [];
+  const activeModels = allModels.filter((m) => m.is_active !== false);
+  const inactiveModels = allModels.filter((m) => m.is_active === false);
+  const modelsHtml =
+    activeModels.map((m) => renderModelRow(m, false)).join("") +
+    (inactiveModels.length
+      ? `<div class="quota-inactive-head">Bugün denenen diğer modeller</div>` +
+        inactiveModels.map((m) => renderModelRow(m, true)).join("")
+      : "");
 
   const ecoBtnHtml = q.can_switch_eco
     ? `<button type="button" id="quotaSwitchEcoBtn" class="btn btn-gold btn-xs" style="align-self:flex-start">⚡ Ekonomik Moda Geç (Flash-Lite)</button>`
@@ -3622,12 +3888,13 @@ function renderQuotaWidget(q) {
     const btn = e.currentTarget;
     btn.disabled = true;
     try {
+      const ecoModel = q.fallback_model || "gemini-3.5-flash-lite";
       await api("/api/settings", {
         method: "POST",
-        body: JSON.stringify({ gemini_strategy_model: q.fallback_model || "gemini-3.5-flash-lite" }),
+        body: JSON.stringify({ gemini_strategy_model: ecoModel, gemini_match_model: ecoModel }),
       });
       await loadSummaryAndMatches();
-      showToast("Strateji modeli Gemini 3.5 Flash-Lite'a geçirildi!");
+      showToast("Strateji ve maç modelleri Gemini 3.5 Flash-Lite'a geçirildi!");
     } catch (err) {
       showToast(`Model değiştirilemedi: ${err.message}`);
     } finally {

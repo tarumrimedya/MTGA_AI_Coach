@@ -121,6 +121,19 @@ CROSS_INSIGHT_SCHEMA: dict[str, Any] = {
             "type": "string",
             "description": "Bu maclardan cikan deste/kart degisikligi sinyali (2-3 cumle).",
         },
+        "version_evaluation": {
+            "type": ["object", "null"],
+            "description": "Ailede 2+ surum varsa yapilan kart degisikliklerinin gercek etkisinin A/B degerlendirmesi; tek surumde null.",
+            "properties": {
+                "headline": {"type": "string"},
+                "verdict": {"type": "string", "enum": ["koru", "test_devam", "geri_al", "karma"]},
+                "confidence": {"type": "string", "enum": ["erken", "orta", "guclu"]},
+                "worked": {"type": "array", "items": {"type": "string"}},
+                "concerns": {"type": "array", "items": {"type": "string"}},
+                "next_step": {"type": "string"},
+            },
+            "required": ["headline", "verdict", "confidence", "worked", "concerns", "next_step"],
+        },
     },
     "required": ["one_recommendation", "why_it_matters", "recurring_patterns", "deck_signal"],
 }
@@ -389,7 +402,7 @@ def get_quota_status() -> dict[str, Any]:
         hit_429_rpd = int(c.get("rpd_429_today", 0)) > 0
         last_err_ts = float(c.get("last_error_ts") or 0.0)
         last_err_status = str(c.get("last_error_status") or "")
-        hit_503_recent = last_err_status == "503" and (now_wall - last_err_ts) < 600.0
+        hit_503_recent = last_err_status == "503" and (now_wall - last_err_ts) < 120.0
         cooldown_sec = max(0, int(_UNHEALTHY_UNTIL.get(mdl, 0.0) - now_mono))
         pct = 100 if (hit_429_rpd or used_today >= rpd_limit) else min(100, round((used_today / max(1, rpd_limit)) * 100))
 
@@ -410,10 +423,27 @@ def get_quota_status() -> dict[str, Any]:
         if mdl == FALLBACK_MODEL and mdl not in (strategy_model, match_model):
             roles.append("Yedek")
 
+        is_active = (
+            mdl in (strategy_model, match_model)
+            or (mdl == FALLBACK_MODEL and strategy_model != FALLBACK_MODEL)
+        )
+        t_parts: list[str] = []
+        if mdl == strategy_model:
+            tl = _generation_config(mdl, task="strategy").get("thinking_level")
+            if tl:
+                t_parts.append(f"Strateji: {tl.capitalize()}")
+        if mdl == match_model:
+            tl = _generation_config(mdl, task="match").get("thinking_level")
+            if tl:
+                t_parts.append(f"Maç: {tl.capitalize()}")
+        thinking_info = " • ".join(t_parts)
+
         row = {
             "id": mdl,
             "label": limits["label"],
             "roles": roles,
+            "is_active": is_active,
+            "thinking_info": thinking_info,
             "used_today": used_today,
             "rpd_limit": rpd_limit,
             "pct": pct,
@@ -422,6 +452,7 @@ def get_quota_status() -> dict[str, Any]:
             "rpd_429_today": int(c.get("rpd_429_today", 0)),
             "rpm_429_today": int(c.get("rpm_429_today", 0)),
             "busy_503_today": int(c.get("busy_503_today", 0)),
+            "timeout_today": int(c.get("timeout_today", 0)),
             "hit_429_rpd": hit_429_rpd,
             "hit_503_recent": hit_503_recent,
             "cooldown_sec": cooldown_sec,
@@ -470,7 +501,13 @@ def get_quota_status() -> dict[str, Any]:
             "Toplu analiz öncesi istek aralığı bırakman veya Flash-Lite kullanman önerilir."
         )
     else:
-        guidance = "Ücretsiz API kotan rahat görünüyor. Günlük sayaçlar yerel kullanıma göre hesaplanır (PT gece yarısı sıfırlanır)."
+        if strategy_model == FALLBACK_MODEL:
+            guidance = (
+                "Free API için önerilen Gemini 3.5 Flash-Lite aktif "
+                "(Strateji: High düşünme, Maç: Low düşünme). Günlük kota rahat; sayaçlar PT gece yarısı sıfırlanır."
+            )
+        else:
+            guidance = "Ücretsiz API kotan rahat görünüyor. Günlük sayaçlar yerel kullanıma göre hesaplanır (PT gece yarısı sıfırlanır)."
 
     can_switch_eco = strategy_model != FALLBACK_MODEL and overall_state != "ok"
 
@@ -564,17 +601,45 @@ def _call_interaction(client: genai.Client, *, task: str = "match", **kwargs):
 
 
 def _parse_json_output(raw: str) -> dict:
-    """Model ciktisindan (opsiyonel ```json``` bloklarini temizleyerek) JSON nesnesini cikarir."""
+    """Model ciktisindan (opsiyonel ```json``` bloklarini ve kucuk bicim hatalarini onararak) JSON nesnesini cikarir."""
     txt = (raw or "").strip()
     txt = re.sub(r"^```(?:json)?\s*|\s*```$", "", txt, flags=re.IGNORECASE).strip()
-    try:
-        return json.loads(txt)
-    except json.JSONDecodeError:
-        start = txt.find("{")
-        end = txt.rfind("}")
-        if start != -1 and end > start:
-            return json.loads(txt[start : end + 1])
-        raise
+
+    candidates: list[str] = [txt]
+    start = txt.find("{")
+    end = txt.rfind("}")
+    if start != -1 and end > start:
+        sub = txt[start : end + 1]
+        if sub != txt:
+            candidates.append(sub)
+
+    last_err: Exception | None = None
+    decoder = json.JSONDecoder(strict=False)
+    for cand in candidates:
+        repaired = re.sub(r",(\s*[}\]])", r"\1", cand)
+        for attempt_str, use_strict in (
+            (cand, True),
+            (cand, False),
+            (repaired, False),
+        ):
+            try:
+                val = json.loads(attempt_str, strict=use_strict)
+                if isinstance(val, dict):
+                    return val
+                last_err = ValueError("Model JSON yaniti bir nesne (dict) degil.")
+            except Exception as exc:
+                last_err = exc
+        try:
+            obj, _ = decoder.raw_decode(repaired)
+            if isinstance(obj, dict):
+                return obj
+            last_err = ValueError("Model JSON yaniti bir nesne (dict) degil.")
+        except Exception as exc:
+            last_err = exc
+
+    if last_err:
+        raise last_err
+    raise ValueError("Model bos veya gecersiz JSON yaniti dondurdu.")
 
 
 def _call_json_interaction(
@@ -588,19 +653,32 @@ def _call_json_interaction(
 ) -> tuple[dict, str | None, str]:
     """Schema-constrained response_format yerine prompt tabanli JSON kullanir (503 hatalarini onler)."""
     schema_str = json.dumps(schema, ensure_ascii=False)
-    interaction, actual_model = _call_interaction(
-        client,
-        task=task,
-        model=model,
-        system_instruction=(
-            system_instruction
-            + "\nCIKTI FORMATI: YALNIZCA asagidaki JSON semasina tam uyan, gecerli tek bir JSON nesnesi dondur. "
-            "Markdown kod blogu (```) veya ekstra aciklama yazma."
-        ),
-        input=f"{user_input}\n\n=== BEKLENEN JSON SEMASI ===\n{schema_str}",
+    sys_inst = (
+        system_instruction
+        + "\nCIKTI FORMATI: YALNIZCA asagidaki JSON semasina tam uyan, gecerli tek bir JSON nesnesi dondur. "
+        "Gecerli RFC 8259 JSON uret: sonda fazla virgul (trailing comma) birakma, tum anahtarlari cift tirnakla yaz. "
+        "Markdown kod blogu (```) veya ekstra aciklama yazma."
     )
-    parsed = _parse_json_output(interaction.output_text or "")
-    return parsed, getattr(interaction, "id", None), actual_model
+    full_input = f"{user_input}\n\n=== BEKLENEN JSON SEMASI ===\n{schema_str}"
+    last_parse_err: Exception | None = None
+    for attempt in range(2):
+        interaction, actual_model = _call_interaction(
+            client,
+            task=task,
+            model=model,
+            system_instruction=sys_inst,
+            input=full_input,
+        )
+        try:
+            parsed = _parse_json_output(interaction.output_text or "")
+            return parsed, getattr(interaction, "id", None), actual_model
+        except (json.JSONDecodeError, ValueError) as exc:
+            last_parse_err = exc
+            if attempt == 0:
+                continue
+    raise RuntimeError(
+        f"AI yaniti gecerli JSON formatinda alinamadi ({last_parse_err}). Lutfen raporu tekrar calistir."
+    ) from last_parse_err
 
 
 def analyze_match(match: dict, model_override: str | None = None) -> dict:
@@ -732,10 +810,31 @@ def synthesize_matches(
         if deck_name
         else ""
     )
+    evo = None
+    match_families = {
+        db.split_deck_family(m.get("deck_name") or "")[0]
+        for m in matches
+        if m.get("deck_name")
+    }
+    if len(match_families) == 1:
+        fam_only = next(iter(match_families))
+        evo = db.build_family_evolution(fam_only)
+    evo_prompt = db.format_family_evolution_prompt(evo)
+    if evo and evo_prompt:
+        evo_section = (
+            f"{evo_prompt}\n"
+            "Ailede birden fazla surum var; `version_evaluation` alanini doldurarak kart degisikliklerinin "
+            "gercek etkisini (eklenen kartlarin mac ici performansi, mana dengesi, WR degisimi ve orneklem buyuklugu) "
+            "degerlendir. Kucuk orneklemde (1-4 mac) kesin yargi yerine 'erken'/'orta' guven belirt.\n\n"
+        )
+    else:
+        evo_section = "Tek surum oldugu icin `version_evaluation` alanini null birak.\n\n"
+
     card_ref_block = _build_deck_card_reference(matches)
     card_ref_section = f"{card_ref_block}\n\n" if card_ref_block else ""
     prompt = (
         f"{deck_ctx}"
+        f"{evo_section}"
         f"{card_ref_section}"
         "Asagidaki son MTG Arena maclarini birlikte degerlendir ve oyuncunun en hizli gelismesi icin "
         "hepsini birlestiren TEK bir ana kocluk onerisi ile tekrarlayan kaliplari cikar:\n\n"
@@ -750,4 +849,6 @@ def synthesize_matches(
         schema=CROSS_INSIGHT_SCHEMA,
         task="strategy",
     )
+    if evo:
+        parsed["version_metrics"] = evo
     return db.save_cross_insight([m["id"] for m in matches], actual_model, parsed, deck_name=deck_name)
