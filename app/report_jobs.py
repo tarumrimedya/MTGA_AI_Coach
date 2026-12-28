@@ -33,7 +33,7 @@ def _rpm_gap_for_model(model: str) -> float:
 
 def _avg_step_seconds(model: str, is_strategy: bool = False) -> float:
     gap = _rpm_gap_for_model(model)
-    base = 11.0 if is_strategy else 6.0
+    base = 22.0 if is_strategy else 6.0
     return max(gap, base)
 
 

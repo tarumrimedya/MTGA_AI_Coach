@@ -11,14 +11,15 @@ from google.genai import types
 
 from app import db, security
 
-DEFAULT_MODEL = "gemini-4-hydrogen"
+DEFAULT_MODEL = "gemini-3.5-flash-lite"
 DEFAULT_MATCH_MODEL = "gemini-3.5-flash-lite"
-DEFAULT_STRATEGY_MODEL = "gemini-4-hydrogen"
+DEFAULT_STRATEGY_MODEL = "gemini-3.5-flash-lite"
 AVAILABLE_MODELS = [
-    {"id": "gemini-3.5-flash-lite", "label": "Gemini 3.5 Flash-Lite (En Hızlı & Ekonomik)"},
-    {"id": "gemini-4-hydrogen", "label": "Gemini 4 Hydrogen (Dengeli & Kural Doğruluğu Yüksek)"},
-    {"id": "gemini-4-argon", "label": "Gemini 4 Argon (Derin Strateji & Deste Kurma)"},
-    {"id": "gemini-4-neon", "label": "Gemini 4 Neon (En Yüksek Zeka + Hız)"},
+    {"id": "gemini-3.5-flash-lite", "label": "Gemini 3.5 Flash-Lite (Önerilen Free API — Kesintisiz, Stratejide High Düşünme)"},
+    {"id": "gemini-4-helium", "label": "Gemini 4 Helium (Yeni Genel Amaçlı — Hızlı & Dengeli)"},
+    {"id": "gemini-3.8-flash", "label": "Gemini 3.8 Flash (Yüksek Kalite Flash)"},
+    {"id": "gemini-4-hydrogen", "label": "Gemini 4 Hydrogen (Önceki Genel Amaçlı)"},
+    {"id": "gemini-4-neon", "label": "Gemini 4 Neon (En Yüksek Zeka + Hız — Dar Free Kota)"},
 ]
 
 SYSTEM_INSTRUCTION = (
@@ -140,25 +141,32 @@ def get_api_key() -> str | None:
     return env_key or None
 
 
+def _normalize_model_id(raw: str) -> str:
+    m = raw.strip()
+    if m == "gemini-4-argon":
+        return "gemini-4-helium"
+    return m
+
+
 def get_model() -> str:
-    return (db.get_setting("gemini_model") or os.environ.get("GEMINI_MODEL") or DEFAULT_MODEL).strip()
+    return _normalize_model_id(db.get_setting("gemini_model") or os.environ.get("GEMINI_MODEL") or DEFAULT_MODEL)
 
 
 def get_match_model() -> str:
-    return (
+    return _normalize_model_id(
         db.get_setting("gemini_match_model")
         or os.environ.get("GEMINI_MATCH_MODEL")
         or DEFAULT_MATCH_MODEL
-    ).strip()
+    )
 
 
 def get_strategy_model() -> str:
-    return (
+    return _normalize_model_id(
         db.get_setting("gemini_strategy_model")
         or db.get_setting("gemini_model")
         or os.environ.get("GEMINI_STRATEGY_MODEL")
         or DEFAULT_STRATEGY_MODEL
-    ).strip()
+    )
 
 
 def _make_client() -> genai.Client:
@@ -178,19 +186,16 @@ def _make_client() -> genai.Client:
 def _generation_config(model: str, task: str = "match") -> dict[str, Any]:
     """Model ve gorev turune gore thinking_level ayarlar.
 
-    - Gemini 4 modelleri: hiz/kalite dengesi icin 'low'.
-    - Gemini 3.5 Flash-Lite ve 3.x Flash modelleri: varsayilan minimal (neredeyse kapali) oldugundan
-      kural dogrulugu icin match/qa/chat -> 'low', strategy (ozet + kart onerisi) -> 'medium'.
+    - Gemini 3.5 / 3.1 Flash-Lite: match/qa/chat -> 'low', strategy (ozet + kart onerisi) -> 'high'.
+    - Gemini 3.6 / 3.7 / 3.8 Flash: match/qa/chat -> 'low', strategy -> 'medium'.
+    - Gemini 4 modelleri ve gemini-helium: hiz/kalite dengesi icin 'low'.
     """
-    if model.startswith("gemini-4-"):
-        return {"thinking_level": "low"}
-    if model.startswith((
-        "gemini-3.5-flash-lite",
-        "gemini-3.6-flash",
-        "gemini-3.8-flash",
-        "gemini-3.1-flash-lite",
-    )):
+    if model.startswith(("gemini-3.5-flash-lite", "gemini-3.1-flash-lite")):
+        return {"thinking_level": "high" if task == "strategy" else "low"}
+    if model.startswith(("gemini-3.6-flash", "gemini-3.7-flash", "gemini-3.8-flash")):
         return {"thinking_level": "medium" if task == "strategy" else "low"}
+    if model.startswith("gemini-4-") or model == "gemini-helium":
+        return {"thinking_level": "low"}
     return {}
 
 
@@ -334,8 +339,9 @@ def _format_match_prompt(match: dict) -> str:
 FALLBACK_MODEL = "gemini-3.5-flash-lite"
 FREE_TIER_LIMITS: dict[str, dict[str, Any]] = {
     "gemini-3.5-flash-lite": {"rpd": 1000, "rpm": 15, "label": "Gemini 3.5 Flash-Lite"},
+    "gemini-4-helium": {"rpd": 20, "rpm": 5, "label": "Gemini 4 Helium"},
+    "gemini-3.8-flash": {"rpd": 20, "rpm": 5, "label": "Gemini 3.8 Flash"},
     "gemini-4-hydrogen": {"rpd": 20, "rpm": 5, "label": "Gemini 4 Hydrogen"},
-    "gemini-4-argon": {"rpd": 20, "rpm": 5, "label": "Gemini 4 Argon"},
     "gemini-4-neon": {"rpd": 20, "rpm": 5, "label": "Gemini 4 Neon"},
 }
 _UNHEALTHY_UNTIL: dict[str, float] = {}
@@ -501,8 +507,8 @@ def _call_interaction(client: genai.Client, *, task: str = "match", **kwargs):
     last_exc: Exception | None = None
     for idx, mdl in enumerate(candidates):
         has_fallback = idx + 1 < len(candidates)
-        default_hard_timeout = 55.0 if task == "strategy" else 45.0
-        hard_timeout = 20.0 if has_fallback else default_hard_timeout
+        default_hard_timeout = 75.0 if task == "strategy" else 45.0
+        hard_timeout = (40.0 if task == "strategy" else 20.0) if has_fallback else default_hard_timeout
         call_kwargs = dict(kwargs)
         call_kwargs["model"] = mdl
         call_kwargs["timeout"] = hard_timeout
@@ -512,43 +518,48 @@ def _call_interaction(client: genai.Client, *, task: str = "match", **kwargs):
         else:
             call_kwargs.pop("generation_config", None)
 
-        fut = _EXECUTOR.submit(client.interactions.create, **call_kwargs)
-        try:
-            res = fut.result(timeout=hard_timeout + 2.0)
-            _UNHEALTHY_UNTIL.pop(mdl, None)
-            db.record_api_call(mdl, "ok", kind="coach")
-            return res, mdl
-        except concurrent.futures.TimeoutError as exc:
-            last_exc = exc
-            db.record_api_call(mdl, "timeout", kind="coach")
-            if has_fallback:
-                _UNHEALTHY_UNTIL[mdl] = time.monotonic() + 600.0
-                continue
-            raise RuntimeError(
-                f"Gemini API ({mdl}) {int(hard_timeout)} sn icinde yanit vermedi. Biraz sonra tekrar dene."
-            ) from exc
-        except Exception as exc:
-            last_exc = exc
-            db.record_api_call(mdl, classify_api_error(exc), kind="coach")
-            msg = security.scrub_secrets(str(exc))
-            low = msg.lower()
-            is_503 = "503" in msg or "Service Unavailable" in msg or "overloaded" in low
-            is_timeout = "timed out" in low or "timeout" in type(exc).__name__.lower()
-            is_429 = "429" in msg or "RESOURCE_EXHAUSTED" in msg or "rate limit" in low or "quota" in low
-            if (is_503 or is_timeout or is_429) and has_fallback:
-                cooldown = 1800.0 if (is_429 and "per day" in low) else 600.0
-                _UNHEALTHY_UNTIL[mdl] = time.monotonic() + cooldown
-                continue
-            if is_503:
+        max_attempts = 3 if not has_fallback else (2 if task == "strategy" else 1)
+        for attempt in range(max_attempts):
+            fut = _EXECUTOR.submit(client.interactions.create, **call_kwargs)
+            try:
+                res = fut.result(timeout=hard_timeout + 2.0)
+                _UNHEALTHY_UNTIL.pop(mdl, None)
+                db.record_api_call(mdl, "ok", kind="coach")
+                return res, mdl
+            except concurrent.futures.TimeoutError as exc:
+                last_exc = exc
+                db.record_api_call(mdl, "timeout", kind="coach")
+                if has_fallback:
+                    _UNHEALTHY_UNTIL[mdl] = time.monotonic() + 60.0
+                    break
                 raise RuntimeError(
-                    "Google Gemini API şu an geçici olarak yoğun (503 Service Unavailable). "
-                    "Biraz bekleyip tekrar dene veya Ayarlar'dan farklı bir model seç."
+                    f"Gemini API ({mdl}) {int(hard_timeout)} sn icinde yanit vermedi. Biraz sonra tekrar dene."
                 ) from exc
-            if is_429:
-                raise RuntimeError(
-                    "Gemini API hız/kota sınırına ulaşıldı (429). Kısa bir süre bekleyip tekrar dene."
-                ) from exc
-            raise
+            except Exception as exc:
+                last_exc = exc
+                db.record_api_call(mdl, classify_api_error(exc), kind="coach")
+                msg = security.scrub_secrets(str(exc))
+                low = msg.lower()
+                is_503 = "503" in msg or "Service Unavailable" in msg or "overloaded" in low
+                is_timeout = "timed out" in low or "timeout" in type(exc).__name__.lower()
+                is_429 = "429" in msg or "RESOURCE_EXHAUSTED" in msg or "rate limit" in low or "quota" in low
+                if is_503 and attempt + 1 < max_attempts:
+                    time.sleep(2.5 * (attempt + 1))
+                    continue
+                if (is_503 or is_timeout or is_429) and has_fallback:
+                    cooldown = 1800.0 if (is_429 and "per day" in low) else 60.0
+                    _UNHEALTHY_UNTIL[mdl] = time.monotonic() + cooldown
+                    break
+                if is_503:
+                    raise RuntimeError(
+                        "Google Gemini API şu an geçici olarak yoğun (503 Service Unavailable). "
+                        "Biraz bekleyip tekrar dene veya Ayarlar'dan farklı bir model seç."
+                    ) from exc
+                if is_429:
+                    raise RuntimeError(
+                        "Gemini API hız/kota sınırına ulaşıldı (429). Kısa bir süre bekleyip tekrar dene."
+                    ) from exc
+                raise
     raise RuntimeError(security.scrub_secrets(str(last_exc)))
 
 

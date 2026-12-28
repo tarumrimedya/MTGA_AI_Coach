@@ -1,7 +1,7 @@
 ; MTG Arena AI Coach - Inno Setup kurulum scripti (admin gerektirmeyen kullanici bazli kurulum)
 [Setup]
 AppName=MTG Arena AI Coach
-AppVersion=0.1.1
+AppVersion=0.1.2
 AppPublisher=MTG Arena AI Coach
 DefaultDirName={localappdata}\Programs\MTGA_AI_Coach
 DefaultGroupName=MTG Arena AI Coach
